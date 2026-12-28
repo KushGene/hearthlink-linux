@@ -97,6 +97,8 @@ struct Inner {
     python: Mutex<Option<Result<String, String>>>,
     /// Forever game folders as of the worker's last look (the page must not scan disks).
     folders: Mutex<Vec<wow::Flavor>>,
+    /// Cached addon versions `(scanner, plans)` for the selected game folder.
+    addons: Mutex<(Option<String>, Option<String>)>,
     /// Trouble notifications: when each text was last shown (the helper's own rule: once a day).
     told: Mutex<HashMap<String, i64>>,
 }
@@ -265,6 +267,7 @@ impl ForeverWowCraft {
                 latest: Mutex::new(None),
                 python: Mutex::new(None),
                 folders: Mutex::new(Vec::new()),
+                addons: Mutex::new((None, None)),
                 told: Mutex::new(HashMap::new()),
             }),
         }
@@ -404,7 +407,7 @@ impl Inner {
     /// Takes what a line of the helper says into the status, and logs it.
     fn on_line(&self, raw: &str, log: bool) {
         let t = strip_stamp(raw).trim();
-        if t.is_empty() || t.starts_with("Wrote ") || t.starts_with("In game: /reload") {
+        if t.is_empty() || t.starts_with("Wrote ") || t.starts_with("In game: /reload") || t.to_lowercase().contains("ctrl+c to stop") {
             if log && t.starts_with("Wrote ") {
                 eprintln!("[foreverwowcraft] {t}");
             }
@@ -418,9 +421,9 @@ impl Inner {
                 let (name, trust) = rest.split_once(" (").unwrap_or((rest, ""));
                 cfg.name = Some(name.to_string());
                 cfg.trust = Some(trust.trim_end_matches(')').to_string()).filter(|s| !s.is_empty());
-            } else if t.starts_with("sent ") {
+            } else if let Some(rest) = t.strip_prefix("sent ") {
                 cfg.last_sent = core::now_unix();
-                cfg.last_sent_text = Some(t["sent ".len()..].to_string());
+                cfg.last_sent_text = Some(rest.to_string());
             } else if let Some(r) = t.strip_prefix("routes for the addon's /fwc window: ") {
                 cfg.routes = Some(r.to_string());
             } else {
@@ -541,14 +544,21 @@ impl Inner {
         self.save();
     }
 
+    fn refresh_addons(&self, game: &wow::Flavor) {
+        let dir = game.addons_dir();
+        *self.addons.lock().unwrap() = (toc_version(&dir, SCANNER), toc_version(&dir, PLANS_ADDON));
+    }
+
     /// Puts the two addons into the game (the helper's own `install-addon`: it leaves a newer
     /// scanner from CurseForge alone) and fetches the lists.
     fn install_addon(&self, game: &wow::Flavor) -> anyhow::Result<()> {
         let had = toc_version(&game.addons_dir(), SCANNER).is_some();
         self.run(&["install-addon"], true)?;
+        self.refresh_addons(game);
         if !had && wow::game_running() {
             let t = "The addon was installed while the game ran: restart it, so that it loads the addon.";
             self.common.warn(t);
+            self.common.set_reload_hint(t);
             self.env.notify("ForeverWowCraft: restart the game", t);
         }
         if let Err(e) = self.run(&["lists"], false) {
@@ -569,6 +579,7 @@ impl Inner {
         }
         self.common.set_health(Health::Busy, "Installing the addon…");
         self.install_addon(&game)?;
+        self.common.set_reload_hint("ForeverWowCraft addon installed or updated. Restart the game or type /reload.");
         self.common.set_health(Health::Ok, "Addon installed; restart the game or /reload");
         Ok(())
     }
@@ -633,17 +644,19 @@ impl Inner {
                 }
             }
             let Some(version) = installed_version() else {
-                c.set_health(Health::Error, "The ForeverWowCraft Helper isn't installed (see Activity)");
+                c.set_health(Health::Error, "The ForeverWowCraft Helper isn't installed");
                 c.sleep(Duration::from_secs(600));
                 continue;
             };
             let Some(game) = self.game() else {
                 self.stop_watch();
                 started_for = None;
+                *self.addons.lock().unwrap() = (None, None);
                 c.set_health(Health::Attention, "No WoW Forever game folder found");
                 c.sleep(Duration::from_secs(60));
                 continue;
             };
+            self.refresh_addons(&game);
             // What the Windows app does at start: the addon, the lists, the name. Again after an
             // update and when the game folder changes.
             let key = (game.path.clone(), version.clone());
@@ -682,7 +695,10 @@ impl Inner {
                 self.stop_watch();
             }
             let cfg = self.cfg.lock().unwrap().clone();
-            let (h, t) = if !cfg.background {
+            let (scanner_v, plans_v) = self.addons.lock().unwrap().clone();
+            let (h, t) = if scanner_v.is_none() || plans_v.is_none() {
+                (Health::Attention, "ForeverWowCraft addon not installed".to_string())
+            } else if !cfg.background {
                 (Health::Idle, "Sends only when you click Send prices now".to_string())
             } else if cfg.last_sent > 0 {
                 (Health::Ok, format!("Last sent {}", core::ago(cfg.last_sent)))
@@ -718,6 +734,13 @@ impl Service for ForeverWowCraft {
     }
     fn action_label(&self) -> &'static str {
         "Send prices"
+    }
+    fn card_action(&self) -> super::CardAction {
+        if matches!(self.common().health().0, Health::Attention | Health::Error) {
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+        } else {
+            super::CardAction::Run(self.action_icon(), self.action_label())
+        }
     }
     /// "Send prices": the scan file as it is, even what was sent already (the Windows
     /// app's menu does the same).
@@ -755,13 +778,57 @@ impl Service for ForeverWowCraft {
         };
 
         use crate::ui::{ib, icon};
+        let game = i.game();
+        let (scanner_v, plans_v) = i.addons.lock().unwrap().clone();
+        let addon_missing = game.is_some() && (scanner_v.is_none() || plans_v.is_none());
+
+        if let Some(Err(e)) = &python {
+            ui.add_space(8.0);
+            crate::ui::callout(ui, Health::Error, "Python 3 required", e, |_| {});
+        }
+        if game.is_none() {
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "No WoW Forever folder found",
+                "Check your World of Warcraft folder in Settings so ForeverWowCraft can install its addon.",
+                |ui| {
+                    if ui.small_button(ib(icon::GEAR, "Open Settings")).clicked() {
+                        i.env.navigate("settings");
+                    }
+                },
+            );
+        } else if addon_missing {
+            let missing_names = match (scanner_v.is_none(), plans_v.is_none()) {
+                (true, true) => "ForeverWowCraftScanner and ForeverWowCraftPlans are",
+                (true, false) => "ForeverWowCraftScanner is",
+                _ => "ForeverWowCraftPlans is",
+            };
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "ForeverWowCraft addon missing",
+                &format!("{missing_names} not installed in your WoW Forever folder."),
+                |ui| {
+                    if crate::ui::primary(ui, !busy && cfg.enabled, icon::DOWNLOAD, "Install addon").clicked() {
+                        spawn(Box::new(|i| {
+                            i.common.info("Checking GitHub for the newest helper and addon…");
+                            if let Err(e) = i.update_addon() {
+                                let message = format!("Couldn't update the addon: {}", core::friendly_error(&e));
+                                i.common.error(&message);
+                                i.common.set_health(Health::Error, message);
+                            }
+                        }));
+                    }
+                },
+            );
+        }
+
         crate::ui::section(ui, "Prices and routes", |ui| {
-            if let Some(Err(e)) = &python {
-                ui.colored_label(crate::ui::health_color(Health::Error), ib(icon::WARNING, e));
-            }
-            let game = i.game();
-            let addons = game.as_ref().map(|g| g.addons_dir());
-            let addon = |name| addons.as_ref().and_then(|a| toc_version(a, name)).unwrap_or_else(|| "not installed".into());
+            let scanner_text = scanner_v.as_deref().unwrap_or("not installed");
+            let plans_text = plans_v.as_deref().unwrap_or("not installed");
             let sender = match &cfg.name {
                 Some(n) => format!("{n}{}", cfg.trust.as_ref().map(|t| format!(" ({t})")).unwrap_or_default()),
                 None => "not registered yet".into(),
@@ -772,19 +839,25 @@ impl Service for ForeverWowCraft {
             if let Some(from) = &cfg.took_over_from {
                 sender_tip.push_str(&format!("\nTaken over from the Windows helper in {from}."));
             }
-            crate::ui::facts(
+            let folder_fact = match &game {
+                Some(g) => crate::ui::FactValue::Path(g.path.clone()),
+                None => crate::ui::FactValue::Text("no WoW Forever folder found".into(), None),
+            };
+            crate::ui::facts_rich(
                 ui,
                 "fwc-status",
                 &[
-                    ("Game folder", game.as_ref().map(|g| g.path.display().to_string()).unwrap_or_else(|| "no WoW Forever folder found".into()), None),
-                    ("Addons", format!("Scanner {} · Plans {}", addon(SCANNER), addon(PLANS_ADDON)), None),
-                    ("Sender", sender, Some(sender_tip)),
+                    ("Game folder", folder_fact),
+                    ("Addons", crate::ui::FactValue::Text(format!("Scanner {scanner_text} · Plans {plans_text}"), None)),
+                    ("Sender", crate::ui::FactValue::Text(sender, Some(sender_tip))),
                     (
                         "Last sent",
-                        if cfg.last_sent > 0 { core::ago(cfg.last_sent) } else { "nothing yet".into() },
-                        cfg.last_sent_text.clone(),
+                        crate::ui::FactValue::Text(
+                            if cfg.last_sent > 0 { core::ago(cfg.last_sent) } else { "nothing yet".into() },
+                            cfg.last_sent_text.clone(),
+                        ),
                     ),
-                    ("Routes", cfg.routes.as_deref().map(routes_lines).unwrap_or_else(|| "–".into()), None),
+                    ("Routes", crate::ui::FactValue::Text(cfg.routes.as_deref().map(routes_lines).unwrap_or_else(|| "–".into()), None)),
                 ],
             );
             let folders = i.folders.lock().unwrap().clone();
@@ -801,7 +874,7 @@ impl Service for ForeverWowCraft {
                     }
                 });
             }
-            ui.add_space(4.0);
+            ui.add_space(10.0);
             let can = !busy && ready && game.is_some() && cfg.enabled;
             ui.horizontal_wrapped(|ui| {
                 if crate::ui::primary(ui, can, icon::UPLOAD, "Send prices now").clicked() {
@@ -1003,6 +1076,7 @@ mod tests {
         let env = Arc::new(Env {
             config: std::sync::RwLock::new(core::GlobalConfig { wow_root: Some(tmp.join("wow")), ..Default::default() }),
             ctx: Mutex::new(None),
+            goto: Mutex::new(None),
         });
         let inner = Inner {
             env,
@@ -1013,6 +1087,7 @@ mod tests {
             latest: Mutex::new(None),
             python: Mutex::new(None),
             folders: Mutex::new(Vec::new()),
+            addons: Mutex::new((None, None)),
             told: Mutex::new(HashMap::new()),
         };
         find_python().unwrap();

@@ -100,14 +100,15 @@ fn main() -> eframe::Result<()> {
     };
     let show = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
-    let goto: ui::Goto = Arc::new(std::sync::Mutex::new(page));
+    if let Some(p) = page {
+        *env.goto.lock().unwrap() = Some(p);
+    }
     if open_tsm {
         open_tsm_or_show(&show);
     }
     {
         let show = show.clone();
         let env = env.clone();
-        let goto = goto.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 use std::io::{BufRead, Read};
@@ -120,7 +121,7 @@ fn main() -> eframe::Result<()> {
                 } else if line.trim() == OPEN_TSM {
                     open_tsm_or_show(&show);
                 } else if let Some(p) = line.trim().strip_prefix("page:") {
-                    *goto.lock().unwrap() = Some(p.to_string());
+                    *env.goto.lock().unwrap() = Some(p.to_string());
                     show.store(true, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     show.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -162,7 +163,6 @@ fn main() -> eframe::Result<()> {
                 updates.clone(),
                 show.clone(),
                 quit.clone(),
-                goto.clone(),
                 Some(cc.egui_ctx.clone()),
             );
             let has_tray = tray.is_some();
@@ -176,7 +176,7 @@ fn main() -> eframe::Result<()> {
             if start_hidden && wayland {
                 cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(true));
             }
-            Ok(Box::new(ui::App::new(cc, env, services, updates, show, quit, wayland, goto, has_tray)))
+            Ok(Box::new(ui::App::new(cc, env, services, updates, show, quit, wayland, has_tray)))
         }),
     )
 }

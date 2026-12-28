@@ -25,6 +25,14 @@ pub struct Meta {
     pub runs_official: bool,
 }
 
+/// Primary button shown on an Overview service card.
+pub enum CardAction {
+    /// Run the service's quick action (`upload_now`).
+    Run(&'static str, &'static str),
+    /// Open the service page (e.g. when setup/login/addon fix is needed).
+    Open(&'static str, &'static str),
+}
+
 pub trait Service: Send + Sync {
     fn meta(&self) -> &'static Meta;
     fn common(&self) -> &Arc<Common>;
@@ -46,6 +54,18 @@ pub trait Service: Send + Sync {
     }
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::UPLOAD
+    }
+    /// Overview card action (defaults to opening setup on Attention/Error).
+    fn card_action(&self) -> CardAction {
+        if matches!(self.common().health().0, crate::core::Health::Attention | crate::core::Health::Error) {
+            CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Open setup")
+        } else {
+            CardAction::Run(self.action_icon(), self.action_label())
+        }
+    }
+    /// True when the service has new local data waiting to upload.
+    fn has_pending(&self) -> bool {
+        false
     }
     /// Part of the tray's "Upload everything now" (not for apps that only open a window).
     fn in_upload_all(&self) -> bool {

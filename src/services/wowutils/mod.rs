@@ -137,6 +137,8 @@ struct State {
     next_forever_sync: i64,
     forever_loot_status: String,
     forever_awards_status: String,
+    /// Per-flavor cache of `(display_name, is_forever, has_wowutils_addon)`.
+    addon_flavors: Vec<(String, bool, bool)>,
 }
 
 #[derive(Clone)]
@@ -202,7 +204,7 @@ enum ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApiError::SignedOut => write!(f, "signed out"),
+            ApiError::SignedOut => write!(f, "logged out"),
             ApiError::Upgrade => write!(f, "WowUtils wants a newer Bridge than the one this app is based on"),
             ApiError::Status(c, body) if body.is_empty() => write!(f, "server returned {c}"),
             ApiError::Status(c, body) => write!(f, "server returned {c}: {body}"),
@@ -243,7 +245,7 @@ impl Inner {
             .send()?;
         match resp.status().as_u16() {
             401 => {
-                self.signed_out("You've been signed out. Sign in to link this device again.");
+                self.signed_out("You've been logged out. Log in to link this device again.");
                 Err(ApiError::SignedOut)
             }
             426 => Err(ApiError::Upgrade),
@@ -277,7 +279,7 @@ impl Inner {
         let (verifier, challenge, state) = (pkce.verifier, pkce.challenge, pkce.state);
         let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(l) => l,
-            Err(e) => return c.error(format!("Couldn't start the sign-in listener: {e}")),
+            Err(e) => return c.error(format!("Couldn't start the login listener: {e}")),
         };
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         let redirect = format!("http://127.0.0.1:{port}/callback");
@@ -293,7 +295,7 @@ impl Inner {
         );
         self.st.lock().unwrap().signing_in = Some(url.clone());
         self.common.repaint();
-        c.info("Opening your browser to sign in to WowUtils…");
+        c.info("Opening your browser to log in to WowUtils…");
         if let Err(e) = open::that(&url) {
             c.warn(format!("Couldn't open the browser ({e}). Use \"Copy link\" and open it yourself."));
         }
@@ -302,8 +304,8 @@ impl Inner {
         self.st.lock().unwrap().signing_in = None;
         let code = match result {
             Ok(Some(code)) => code,
-            Ok(None) => return c.info("Sign-in was cancelled."),
-            Err(e) => return c.error(format!("Couldn't finish signing in: {e}")),
+            Ok(None) => return c.info("Login was cancelled."),
+            Err(e) => return c.error(format!("Couldn't finish logging in: {e}")),
         };
         let r = self
             .http
@@ -321,7 +323,7 @@ impl Inner {
                 let who = cfg.battletag.clone();
                 drop(cfg);
                 self.save();
-                c.good(format!("Signed in as {who}."));
+                c.good(format!("Logged in as {who}."));
                 let mut st = self.st.lock().unwrap();
                 st.next_groups_poll = 0;
                 st.next_heartbeat = 0;
@@ -344,7 +346,7 @@ impl Inner {
         drop(c);
         self.save();
         self.st.lock().unwrap().groups = None;
-        self.common.info("Signed out.");
+        self.common.info("Logged out.");
     }
 
     // ---- raid groups ---------------------------------------------------------------
@@ -592,11 +594,14 @@ impl Inner {
             };
             let payloads = payloads_for(&ids);
             match write_data_lua(&f.addons_dir().join(DATA_ADDON), &payloads) {
-                Ok(Some(rev)) => self.common.good(format!(
-                    "{}: wrote raid data for {} group(s) into the game (rev {rev}). /reload in game to see it.",
-                    f.display_name(),
-                    payloads.len()
-                )),
+                Ok(Some(rev)) => {
+                    self.common.good(format!(
+                        "{}: wrote raid data for {} group(s) into the game (rev {rev}). /reload in game to see it.",
+                        f.display_name(),
+                        payloads.len()
+                    ));
+                    self.common.set_reload_hint("Updated raid wishlists in game. Type /reload in game to see them.");
+                }
                 Ok(None) => {}
                 Err(e) => self.common.error(format!("{}: couldn't write the raid data: {e}", f.display_name())),
             }
@@ -743,9 +748,21 @@ impl Inner {
 
     // ---- the worker --------------------------------------------------------------------
 
+    fn refresh_addon_flavors(&self) -> Vec<(String, bool, bool)> {
+        let flavors: Vec<(String, bool, bool)> = self
+            .env
+            .flavors()
+            .into_iter()
+            .map(|f| (f.display_name(), core::wow::is_forever(&f), f.addons_dir().join(ADDON).is_dir()))
+            .collect();
+        self.st.lock().unwrap().addon_flavors = flavors.clone();
+        flavors
+    }
+
     fn tick(&self) {
+        let addon_flavors = self.refresh_addon_flavors();
         if self.token().is_none() {
-            self.common.set_health(Health::Attention, "Not signed in");
+            self.common.set_health(Health::Attention, "Not logged in");
             return;
         }
         let now = core::now_unix();
@@ -782,12 +799,42 @@ impl Inner {
         };
         match run() {
             Ok(()) => {
-                let last = self.cfg.lock().unwrap().last_upload;
-                let who = self.cfg.lock().unwrap().battletag.clone();
-                let text = if last > 0 { format!("{who} · last sent {}", core::ago(last)) } else { format!("Signed in as {who}") };
-                self.common.set_health(Health::Ok, text);
+                let (last, who, selected, saved_games) = {
+                    let c = self.cfg.lock().unwrap();
+                    (c.last_upload, c.battletag.clone(), c.selected_groups.clone(), c.group_games.clone())
+                };
+                let groups = self.st.lock().unwrap().groups.clone().unwrap_or_default();
+                let missing_for_selected = addon_flavors.iter().any(|(_, is_forever, has)| {
+                    if *has {
+                        return false;
+                    }
+                    selected.iter().any(|id| {
+                        let g = groups
+                            .iter()
+                            .find(|g| &g.id == id && !g.game.is_empty())
+                            .map(|g| g.game.as_str())
+                            .or_else(|| saved_games.get(id).map(String::as_str));
+                        match g {
+                            Some("forever") => *is_forever,
+                            Some(_) => !*is_forever,
+                            None => false,
+                        }
+                    })
+                });
+                let (h, text) = if addon_flavors.is_empty() {
+                    (Health::Attention, "No WoW game folder found".to_string())
+                } else if !addon_flavors.iter().any(|(_, _, has)| *has) {
+                    (Health::Attention, "WowUtils addon missing".to_string())
+                } else if missing_for_selected {
+                    (Health::Attention, "WowUtils addon missing in some WoW versions".to_string())
+                } else if last > 0 {
+                    (Health::Ok, format!("{who} · last sent {}", core::ago(last)))
+                } else {
+                    (Health::Ok, format!("Logged in as {who}"))
+                };
+                self.common.set_health(h, text);
             }
-            Err(ApiError::SignedOut) => self.common.set_health(Health::Attention, "Signed out, sign in again"),
+            Err(ApiError::SignedOut) => self.common.set_health(Health::Attention, "Logged out, log in again"),
             Err(ApiError::Upgrade) => {
                 self.common.set_health(Health::Error, "WowUtils needs a newer app");
                 self.common.error("WowUtils asks for a newer Bridge than the one this app is based on. Syncing waits for a Hearthlink update.");
@@ -856,6 +903,15 @@ impl Service for WowUtils {
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::SYNC
     }
+    fn card_action(&self) -> super::CardAction {
+        if self.inner.token().is_none() {
+            super::CardAction::Open(crate::ui::icon::SIGN_IN, "Log in")
+        } else if matches!(self.common().health().0, Health::Attention | Health::Error) {
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+        } else {
+            super::CardAction::Run(self.action_icon(), self.action_label())
+        }
+    }
     fn upload_now(&self) {
         let i = self.inner.clone();
         std::thread::spawn(move || {
@@ -876,10 +932,49 @@ impl Service for WowUtils {
         let cfg = i.cfg.lock().unwrap().clone();
         let busy = i.common.is_busy();
 
+        let addon_flavors = i.st.lock().unwrap().addon_flavors.clone();
+        if addon_flavors.is_empty() && i.env.wow_root().is_none() {
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "No WoW game folders found",
+                "Check your World of Warcraft folder in Settings so Hearthlink can sync WowUtils.",
+                |ui| {
+                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, "Open Settings")).clicked() {
+                        i.env.navigate("settings");
+                    }
+                },
+            );
+        } else if !addon_flavors.is_empty() && addon_flavors.iter().any(|(_, _, has)| !*has) {
+            let all_missing = addon_flavors.iter().all(|(_, _, has)| !*has);
+            let title = if all_missing {
+                "WowUtils addon missing"
+            } else {
+                "WowUtils addon missing in some WoW versions"
+            };
+            let badges: Vec<(&str, bool, &str)> = addon_flavors
+                .iter()
+                .map(|(name, _, has)| (name.as_str(), *has, if *has { "installed" } else { "missing" }))
+                .collect();
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                title,
+                "The WowUtils addon collects your character data and receives wishlists. Install it with an addon manager:",
+                |ui| {
+                    crate::ui::flavor_badges(ui, &badges);
+                    ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "CurseForge"), "https://www.curseforge.com/wow/addons/wowutils");
+                    ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "Wago"), "https://addons.wago.io/addons/wowutils");
+                },
+            );
+        }
+
         crate::ui::section(ui, "Account", |ui| {
             let signing = i.st.lock().unwrap().signing_in.clone();
             if let Some(url) = signing {
-                ui.label("Waiting for you to sign in on wowutils.com in your browser…");
+                ui.label("Waiting for you to log in on wowutils.com in your browser…");
                 ui.horizontal(|ui| {
                     if ui.button(crate::ui::ib(crate::ui::icon::EXTERNAL, "Open the page again")).clicked() {
                         let _ = open::that(&url);
@@ -892,32 +987,21 @@ impl Service for WowUtils {
                     }
                 });
             } else if cfg.token.is_empty() {
-                ui.label("Sign in to link this PC to your WowUtils account.");
-                if crate::ui::primary(ui, !busy, crate::ui::icon::SIGN_IN, "Sign in to WowUtils").clicked() {
+                ui.label("Log in to link this PC to your WowUtils account.");
+                if crate::ui::primary(ui, !busy, crate::ui::icon::SIGN_IN, "Log in to WowUtils").clicked() {
                     let i = i.clone();
                     std::thread::spawn(move || i.sign_in());
                 }
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(format!("Signed in as {}", cfg.battletag));
-                    if ui.small_button(crate::ui::ib(crate::ui::icon::SIGN_OUT, "Sign out")).clicked() {
+                    ui.label(format!("Logged in as {}", cfg.battletag));
+                    if crate::ui::confirm_button(ui, "wu-logout", true, crate::ui::icon::SIGN_OUT, "Log out", "Confirm log out", None) {
                         let i = i.clone();
                         std::thread::spawn(move || i.sign_out());
                     }
                 });
             }
         });
-
-        let flavors = i.env.flavors();
-        if !flavors.is_empty() && !flavors.iter().any(|f| f.addons_dir().join(ADDON).is_dir()) {
-            crate::ui::section(ui, "WowUtils addon missing", |ui| {
-                ui.label("The WowUtils addon collects your character data. Install it with an addon manager:");
-                ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "CurseForge"), "https://www.curseforge.com/wow/addons/wowutils");
-                    ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "Wago"), "https://addons.wago.io/addons/wowutils");
-                });
-            });
-        }
 
         if cfg.token.is_empty() {
             return;
@@ -970,18 +1054,18 @@ impl Service for WowUtils {
 
         crate::ui::section(ui, "Character data", |ui| {
             let accounts = i.st.lock().unwrap().accounts.clone();
-            if accounts.is_empty() {
-                ui.label("No addon data yet. Play with the addon, then log out or /reload.");
-            }
             let mut c = cfg.clone();
-            egui::ScrollArea::horizontal().id_salt("wu-accounts-scroll").show(ui, |ui| {
-                egui::Grid::new("wu-accounts").striped(true).num_columns(4).show(ui, |ui| {
-                    ui.strong("Send");
-                    ui.strong("Account");
-                    ui.strong("Characters");
-                    ui.strong("Status");
-                    ui.end_row();
-                    for a in &accounts {
+            if accounts.is_empty() {
+                ui.label(egui::RichText::new("No addon data yet. Play with the addon, then log out or /reload.").color(egui::Color32::from_rgb(0x8B, 0x90, 0x99)));
+            } else {
+                let cols = [
+                    crate::ui::TableCol { label: "Send", weight: 0.7, right_align: false },
+                    crate::ui::TableCol { label: "Account", weight: 2.6, right_align: false },
+                    crate::ui::TableCol { label: "Chars", weight: 0.8, right_align: true },
+                    crate::ui::TableCol { label: "Status", weight: 3.0, right_align: false },
+                ];
+                crate::ui::full_width_table(ui, &cols, &accounts, |ui, ci, a| match ci {
+                    0 => {
                         let mut on = !c.disabled_accounts.contains(&a.key);
                         if ui.checkbox(&mut on, "").changed() {
                             if on {
@@ -990,20 +1074,25 @@ impl Service for WowUtils {
                                 c.disabled_accounts.push(a.key.clone());
                             }
                         }
-                        ui.label(format!("{} · {}", a.flavor, a.account));
-                        ui.label(a.characters.to_string());
-                        ui.label(&a.status);
-                        ui.end_row();
+                    }
+                    1 => {
+                        ui.add(egui::Label::new(format!("{} · {}", a.flavor, a.account)).truncate());
+                    }
+                    2 => {
+                        ui.label(egui::RichText::new(a.characters.to_string()).monospace());
+                    }
+                    _ => {
+                        ui.add(egui::Label::new(&a.status).truncate()).on_hover_text(&a.status);
                     }
                 });
-            });
+            }
             if c.disabled_accounts != cfg.disabled_accounts {
                 i.cfg.lock().unwrap().disabled_accounts = c.disabled_accounts;
                 i.save();
                 i.st.lock().unwrap().next_upload = 0;
                 i.common.wake();
             }
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if crate::ui::primary(ui, !busy, crate::ui::icon::UPLOAD, "Sync now").clicked() {
                     self.upload_now();
@@ -1060,7 +1149,7 @@ impl Service for WowUtils {
             }
         });
 
-        if flavors.iter().any(core::wow::is_forever) {
+        if addon_flavors.iter().any(|(_, is_forever, _)| *is_forever) {
             let (loot_status, awards_status) = {
                 let st = i.st.lock().unwrap();
                 (st.forever_loot_status.clone(), st.forever_awards_status.clone())

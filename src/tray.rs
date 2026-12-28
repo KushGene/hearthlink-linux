@@ -3,7 +3,6 @@
 
 use crate::core::{Env, Health, Notify};
 use crate::services::Service;
-use crate::ui::Goto;
 use ksni::blocking::TrayMethods;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +14,6 @@ struct Tray {
     updates: Arc<crate::update::Updates>,
     show: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
-    goto: Goto,
     ctx: Option<eframe::egui::Context>,
     /// The app icon: plain, with an amber dot (something to do) and with a red dot (an error).
     icons: [ksni::Icon; 3],
@@ -26,7 +24,7 @@ struct Tray {
 impl Tray {
     fn open(&self, page: Option<&'static str>) {
         if let Some(p) = page {
-            *self.goto.lock().unwrap() = Some(p.to_string());
+            *self.env.goto.lock().unwrap() = Some(p.to_string());
         }
         self.show.store(true, Ordering::SeqCst);
         if let Some(c) = &self.ctx {
@@ -198,6 +196,15 @@ impl ksni::Tray for Tray {
             }
             .into(),
         );
+        items.push(
+            StandardItem {
+                label: "Settings…".into(),
+                icon_name: "preferences-system".into(),
+                activate: Box::new(|t: &mut Self| t.open(Some("settings"))),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
@@ -284,7 +291,6 @@ pub fn spawn(
     updates: Arc<crate::update::Updates>,
     show: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
-    goto: Goto,
     ctx: Option<eframe::egui::Context>,
 ) -> Option<ksni::blocking::Handle<impl ksni::Tray>> {
     let tray = Tray {
@@ -293,7 +299,6 @@ pub fn spawn(
         updates,
         show,
         quit,
-        goto,
         ctx,
         icons: tray_icons(crate::APP_ICON),
         menu_icons: Mutex::new(HashMap::new()),

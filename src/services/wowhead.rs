@@ -990,10 +990,22 @@ fn looter_files_for(update: &LooterUpdate, branch: u32) -> Vec<(String, String, 
 
 // ---------------------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct GamePending {
+    name: String,
+    version: String,
+    wdb: usize,
+    hotfixes: usize,
+    looter_installed: bool,
+    looter_files: usize,
+    looter_unsent: usize,
+}
+
 #[derive(Default, Clone)]
 struct Pending {
     scanned_at: i64,
-    games: Vec<(String, String, usize, usize, usize)>, // (game, version, wdb new, hotfix new, looter files)
+    games: Vec<GamePending>,
+    accounts: Vec<String>,
     total: usize,
 }
 
@@ -1119,13 +1131,29 @@ impl Inner {
 
     fn scan(&self) -> Pending {
         let mut p = Pending { scanned_at: now_unix(), ..Default::default() };
+        let mut accounts = std::collections::BTreeSet::new();
         for g in self.games() {
             let wdb: usize = load_wdbs(&g).iter().map(|w| w.manifest.new_count()).sum();
-            let hot: usize = load_dbcaches(&g).iter().map(|f| f.manifest.new_count()).sum();
-            let lua = load_looter_files(&g).iter().filter(|f| !f.uploaded).count();
-            p.total += wdb + hot + lua;
-            p.games.push((g.branch.display.to_string(), g.version.clone().unwrap_or_default(), wdb, hot, lua));
+            let hotfixes: usize = load_dbcaches(&g).iter().map(|f| f.manifest.new_count()).sum();
+            let looter_installed = g.flavor.addons_dir().join("+Wowhead_Looter").is_dir();
+            let all_looter = load_looter_files(&g);
+            let looter_files = all_looter.len();
+            let looter_unsent = all_looter.iter().filter(|f| !f.uploaded).count();
+            for (acc, _) in g.flavor.accounts() {
+                accounts.insert(acc);
+            }
+            p.total += wdb + hotfixes + looter_unsent;
+            p.games.push(GamePending {
+                name: g.branch.display.to_string(),
+                version: g.version.clone().unwrap_or_default(),
+                wdb,
+                hotfixes,
+                looter_installed,
+                looter_files,
+                looter_unsent,
+            });
         }
+        p.accounts = accounts.into_iter().collect();
         *self.pending.lock().unwrap() = p.clone();
         self.common.repaint();
         p
@@ -1401,10 +1429,11 @@ impl Inner {
         let c = &self.common;
         let mut updated = 0;
         let mut failed = 0;
+        let wow_re = Regex::new(r"(?i)%WoW.*?%").unwrap();
         for g in self.games() {
             let mut fresh = 0;
             for (hash, name, dest) in looter_files_for(update, g.branch.id) {
-                let rel = Regex::new(r"(?i)%WoW.*?%").unwrap().replace(&dest, "").replace('\\', "/");
+                let rel = wow_re.replace(&dest, "").replace('\\', "/");
                 let dir = g.flavor.path.join(rel.trim_start_matches('/'));
                 let file = dir.join(name.rsplit('/').next().unwrap_or(&name));
                 if fs::read(&file).map(|d| core::md5_hex(&d) == hash).unwrap_or(false) {
@@ -1438,11 +1467,15 @@ impl Inner {
         let note = if failed > 0 {
             "Some Looter files couldn't be updated; it's tried again later.".to_string()
         } else if updated > 0 {
+            if wow::game_running() {
+                c.set_reload_hint("Wowhead Looter addon was updated while WoW is running. Restart the game or type /reload.");
+            }
             format!("Looter addon updated {}", core::fmt_time(now_unix()))
         } else {
             format!("Looter addon is up to date (checked {})", core::fmt_time(now_unix()))
         };
         *self.looter_note.lock().unwrap() = note;
+        self.scan();
     }
 
     /// The in-game sync: every 2 seconds, like the Windows client's sync timer.
@@ -1716,21 +1749,27 @@ impl Inner {
                 std::thread::sleep(Duration::from_secs(5));
                 c.exclusive(|| self.upload(false));
             } else if !c.is_busy() {
-                if self.pending.lock().unwrap().scanned_at < now_unix() - 600 && !running {
+                let scanned_at = self.pending.lock().unwrap().scanned_at;
+                if scanned_at == 0 || (scanned_at < now_unix() - 600 && !running) {
                     self.scan();
                 }
+                let p = self.pending.lock().unwrap().clone();
+                let keep_looter = self.cfg.lock().unwrap().keep_looter_updated;
+                let missing_looter = p.games.iter().any(|g| !g.looter_installed);
+                let all_missing_looter = !p.games.is_empty() && p.games.iter().all(|g| !g.looter_installed);
                 let token = self.cfg.lock().unwrap().token.clone();
-                let health = if running {
+                let health = if p.games.is_empty() {
+                    (Health::Attention, "No WoW game folder found".to_string())
+                } else if (all_missing_looter && !running) || (!keep_looter && missing_looter) {
+                    (Health::Attention, "Wowhead Looter addon missing".to_string())
+                } else if running {
                     (Health::Ok, "WoW is running: uploads after you close it".to_string())
                 } else if token.is_empty() {
                     (Health::Attention, "Not logged in (uploads go in anonymously)".to_string())
+                } else if p.total > 0 {
+                    (Health::Ok, format!("{} new records ready to upload", p.total))
                 } else {
-                    let p = self.pending.lock().unwrap().total;
-                    if p > 0 {
-                        (Health::Ok, format!("{p} new records ready to upload"))
-                    } else {
-                        (Health::Ok, "Up to date".to_string())
-                    }
+                    (Health::Ok, "Up to date".to_string())
                 };
                 if c.health().0 != Health::Error {
                     c.set_health(health.0, health.1);
@@ -1788,10 +1827,67 @@ impl Service for Wowhead {
         });
     }
 
+    fn has_pending(&self) -> bool {
+        self.inner.pending.lock().unwrap().total > 0
+    }
+
+    fn card_action(&self) -> super::CardAction {
+        let p = self.inner.pending.lock().unwrap();
+        let no_games = p.scanned_at > 0 && p.games.is_empty();
+        let missing = p.games.iter().any(|g| !g.looter_installed);
+        let keep = self.inner.cfg.lock().unwrap().keep_looter_updated;
+        if no_games || (!keep && missing) || (!p.games.is_empty() && p.games.iter().all(|g| !g.looter_installed)) {
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Open setup")
+        } else {
+            super::CardAction::Run(self.action_icon(), self.action_label())
+        }
+    }
+
     fn ui(&self, ui: &mut egui::Ui) {
         let i = &self.inner;
         let cfg = i.cfg.lock().unwrap().clone();
         let busy = i.common.is_busy();
+        let p = i.pending.lock().unwrap().clone();
+
+        if p.scanned_at > 0 && p.games.is_empty() {
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "No WoW game folders found",
+                "Check your World of Warcraft folder in Settings so Hearthlink can scan caches and keep Wowhead Looter updated.",
+                |ui| {
+                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, "Open Settings")).clicked() {
+                        i.env.navigate("settings");
+                    }
+                },
+            );
+        } else if !p.games.is_empty() && p.games.iter().any(|g| !g.looter_installed) {
+            ui.add_space(8.0);
+            let badges: Vec<(&str, bool, &str)> = p
+                .games
+                .iter()
+                .map(|g| (g.name.as_str(), g.looter_installed, if g.looter_installed { "Looter" } else { "Looter missing" }))
+                .collect();
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "Wowhead Looter addon missing",
+                "Install the Wowhead Looter addon to collect in-game drops, quests and character sync data.",
+                |ui| {
+                    crate::ui::flavor_badges(ui, &badges);
+                    if crate::ui::primary(ui, !busy, crate::ui::icon::DOWNLOAD, "Install Looter addon").clicked() {
+                        let i = i.clone();
+                        std::thread::spawn(move || {
+                            i.common.exclusive(|| match i.fetch_update() {
+                                Ok(u) => i.update_looter(&u),
+                                Err(e) => i.common.error(format!("Update error: {}", core::friendly_error(&e))),
+                            });
+                        });
+                    }
+                },
+            );
+        }
 
         crate::ui::section(ui, "Account", |ui| {
             let login = i.login.lock().unwrap();
@@ -1807,7 +1903,6 @@ impl Service for Wowhead {
                     if ui.button(crate::ui::ib(crate::ui::icon::X, "Cancel")).clicked() {
                         drop(login);
                         *i.login.lock().unwrap() = LoginState::default();
-                        return;
                     }
                 });
             } else if cfg.token.is_empty() {
@@ -1819,7 +1914,7 @@ impl Service for Wowhead {
             } else {
                 ui.horizontal(|ui| {
                     ui.label(format!("Logged in as {}", cfg.user));
-                    if ui.small_button(crate::ui::ib(crate::ui::icon::SIGN_OUT, "Log out")).clicked() {
+                    if crate::ui::confirm_button(ui, "wh-logout", true, crate::ui::icon::SIGN_OUT, "Log out", "Confirm log out", None) {
                         let mut c = i.cfg.lock().unwrap();
                         c.token.clear();
                         c.user.clear();
@@ -1832,27 +1927,47 @@ impl Service for Wowhead {
         });
 
         crate::ui::section(ui, "Upload", |ui| {
-            let p = i.pending.lock().unwrap().clone();
             if p.games.is_empty() {
-                ui.label("No game folders found. Check the WoW folder in Settings.");
-            }
-            egui::ScrollArea::horizontal().id_salt("wh-games-scroll").show(ui, |ui| {
-                egui::Grid::new("wh-games").striped(true).num_columns(4).show(ui, |ui| {
-                    ui.strong("Game");
-                    ui.strong("Cache");
-                    ui.strong("Hotfixes");
-                    ui.strong("Looter");
-                    ui.end_row();
-                    for (game, version, wdb, hot, lua) in &p.games {
-                        ui.label(format!("{game}  {version}"));
-                        ui.label(wdb.to_string());
-                        ui.label(hot.to_string());
-                        ui.label(if *lua > 0 { format!("{lua} to send") } else { "sent".into() });
-                        ui.end_row();
+                ui.label(egui::RichText::new("No game folders to show yet.").color(egui::Color32::from_rgb(0x8B, 0x90, 0x99)));
+            } else {
+                let cols = [
+                    crate::ui::TableCol { label: "Game", weight: 3.4, right_align: false },
+                    crate::ui::TableCol { label: "Cache", weight: 1.0, right_align: true },
+                    crate::ui::TableCol { label: "Hotfixes", weight: 1.1, right_align: true },
+                    crate::ui::TableCol { label: "Looter", weight: 2.0, right_align: false },
+                ];
+                crate::ui::full_width_table(ui, &cols, &p.games, |ui, ci, g| match ci {
+                    0 => {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(&g.name);
+                            if !g.version.is_empty() {
+                                ui.label(egui::RichText::new(&g.version).monospace().small().color(egui::Color32::from_rgb(0x8B, 0x90, 0x99)));
+                            }
+                        });
+                    }
+                    1 => {
+                        let color = if g.wdb > 0 { crate::ui::ACCENT } else { egui::Color32::from_rgb(0x8B, 0x90, 0x99) };
+                        ui.label(egui::RichText::new(g.wdb.to_string()).monospace().color(color));
+                    }
+                    2 => {
+                        let color = if g.hotfixes > 0 { crate::ui::ACCENT } else { egui::Color32::from_rgb(0x8B, 0x90, 0x99) };
+                        ui.label(egui::RichText::new(g.hotfixes.to_string()).monospace().color(color));
+                    }
+                    _ => {
+                        if !g.looter_installed {
+                            ui.colored_label(crate::ui::ACCENT, crate::ui::ib(crate::ui::icon::WARNING, "Not installed"));
+                        } else if g.looter_unsent > 0 {
+                            ui.colored_label(crate::ui::ACCENT, format!("{} to send", g.looter_unsent));
+                        } else if g.looter_files == 0 {
+                            ui.label(egui::RichText::new("No data yet").color(egui::Color32::from_rgb(0x8B, 0x90, 0x99)));
+                        } else {
+                            ui.colored_label(crate::ui::health_color(Health::Ok), crate::ui::ib(crate::ui::icon::CHECK, "Up to date"));
+                        }
                     }
                 });
-            });
-            ui.add_space(6.0);
+            }
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let btn = crate::ui::primary(ui, !busy, crate::ui::icon::UPLOAD, "Upload now");
                 if btn.clicked() {
@@ -1884,24 +1999,16 @@ impl Service for Wowhead {
             {
                 c.upload_character_data = Some(chars);
             }
-            let accounts: Vec<String> = i
-                .env
-                .flavors()
-                .iter()
-                .flat_map(|f| f.accounts().into_iter().map(|a| a.0))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if !accounts.is_empty() {
+            if !p.accounts.is_empty() {
                 ui.collapsing("Skip characters of some accounts", |ui| {
                     crate::ui::hint(ui, "Game data from ticked accounts is still sent, their characters aren't.");
-                    for a in accounts {
-                        let mut ex = c.excluded_accounts.contains(&a);
-                        if ui.checkbox(&mut ex, &a).changed() {
+                    for a in &p.accounts {
+                        let mut ex = c.excluded_accounts.contains(a);
+                        if ui.checkbox(&mut ex, a).changed() {
                             if ex {
                                 c.excluded_accounts.push(a.clone());
                             } else {
-                                c.excluded_accounts.retain(|x| x != &a);
+                                c.excluded_accounts.retain(|x| x != a);
                             }
                         }
                     }

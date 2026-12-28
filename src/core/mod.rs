@@ -1,3 +1,4 @@
+pub mod dialog;
 pub mod lua;
 pub mod oauth;
 pub mod store;
@@ -244,6 +245,8 @@ pub struct Upstream {
 pub struct Common {
     pub log: Mutex<VecDeque<LogLine>>,
     pub health: Mutex<(Health, String)>,
+    pub last_error: Mutex<Option<String>>,
+    pub reload_hint: Mutex<Option<String>>,
     pub upstream: Mutex<Upstream>,
     pub busy: AtomicBool,
     wake: (Mutex<bool>, Condvar),
@@ -254,6 +257,11 @@ impl Common {
     pub fn log(&self, level: Level, text: impl Into<String>) {
         let text = text.into();
         eprintln!("[{level:?}] {text}");
+        if level == Level::Error {
+            *self.last_error.lock().unwrap() = Some(text.clone());
+        } else if level == Level::Good {
+            *self.last_error.lock().unwrap() = None;
+        }
         let mut l = self.log.lock().unwrap();
         l.push_front(LogLine { at: now_unix(), level, text });
         l.truncate(400);
@@ -274,8 +282,39 @@ impl Common {
     }
 
     pub fn set_health(&self, h: Health, text: impl Into<String>) {
-        *self.health.lock().unwrap() = (h, text.into());
+        let text = text.into();
+        match h {
+            Health::Error => {
+                let mut err = self.last_error.lock().unwrap();
+                if err.is_none() {
+                    *err = Some(text.clone());
+                }
+            }
+            Health::Ok | Health::Idle | Health::Off => {
+                *self.last_error.lock().unwrap() = None;
+            }
+            _ => {}
+        }
+        *self.health.lock().unwrap() = (h, text);
         self.repaint();
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    pub fn set_reload_hint(&self, text: impl Into<String>) {
+        *self.reload_hint.lock().unwrap() = Some(text.into());
+        self.repaint();
+    }
+
+    pub fn clear_reload_hint(&self) {
+        *self.reload_hint.lock().unwrap() = None;
+        self.repaint();
+    }
+
+    pub fn reload_hint(&self) -> Option<String> {
+        self.reload_hint.lock().unwrap().clone()
     }
 
     pub fn health(&self) -> (Health, String) {
@@ -323,6 +362,7 @@ impl Common {
 pub struct Env {
     pub config: RwLock<GlobalConfig>,
     pub ctx: Mutex<Option<eframe::egui::Context>>,
+    pub goto: Mutex<Option<String>>,
 }
 
 impl Env {
@@ -334,7 +374,14 @@ impl Env {
         if cfg.wow_root.as_ref().is_none_or(|p| !wow::is_install_root(p)) {
             cfg.wow_root = wow::detect_installs().into_iter().next().or(cfg.wow_root);
         }
-        Arc::new(Self { config: RwLock::new(cfg), ctx: Mutex::new(None) })
+        Arc::new(Self { config: RwLock::new(cfg), ctx: Mutex::new(None), goto: Mutex::new(None) })
+    }
+
+    pub fn navigate(&self, page: &str) {
+        *self.goto.lock().unwrap() = Some(page.to_string());
+        if let Some(c) = self.ctx.lock().unwrap().as_ref() {
+            c.request_repaint();
+        }
     }
 
     pub fn save(&self) {

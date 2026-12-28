@@ -127,6 +127,14 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone)]
+struct FlavorAddons {
+    name: String,
+    wishlist: bool,
+    loot: bool,
+    companion: bool,
+}
+
 #[derive(Default)]
 struct State {
     next_wishlists: i64,
@@ -138,6 +146,7 @@ struct State {
     wishlist_status: String,
     loot_status: String,
     companion_status: String,
+    addon_flavors: Vec<FlavorAddons>,
 }
 
 pub struct WowAudit {
@@ -401,6 +410,7 @@ impl Inner {
         self.save();
         if wrote > 0 {
             self.common.good("Wrote the team's wishlists into the game. /reload in game to see them.");
+            self.common.set_reload_hint("Updated team wishlists in game. Type /reload in game to see them.");
         }
         self.st.lock().unwrap().wishlist_status = format!(
             "{} wishes for {} characters · checked {}",
@@ -634,7 +644,31 @@ impl Inner {
 
     // ---- worker -----------------------------------------------------------------------
 
+    fn refresh_addon_flavors(&self) -> Vec<FlavorAddons> {
+        let list: Vec<FlavorAddons> = self
+            .env
+            .flavors()
+            .into_iter()
+            .map(|f| {
+                let a = f.addons_dir();
+                let has_rclc_wowaudit = a.join(RCLC_MODULE).is_dir();
+                let has_slc = SLC_ADDONS.iter().any(|n| a.join(n).is_dir());
+                let has_gargul_wowaudit = a.join(GARGUL_MODULE).is_dir();
+                let has_gargul_any = has_gargul(&a);
+                FlavorAddons {
+                    name: f.display_name(),
+                    wishlist: has_rclc_wowaudit || has_slc || has_gargul_wowaudit,
+                    loot: has_rclc_wowaudit || has_gargul_any,
+                    companion: a.join(COMPANION).is_dir(),
+                }
+            })
+            .collect();
+        self.st.lock().unwrap().addon_flavors = list.clone();
+        list
+    }
+
     fn tick(&self, force: bool) {
+        let addon_flavors = self.refresh_addon_flavors();
         let cfg = self.cfg.lock().unwrap().clone();
         if cfg.teams.is_empty() && cfg.token.is_empty() {
             self.common.set_health(Health::Attention, "Add a team or log in");
@@ -661,11 +695,29 @@ impl Inner {
         match run() {
             Ok(()) => {
                 let c = self.cfg.lock().unwrap();
-                let who = if c.battletag.is_empty() { "Not logged in".to_string() } else { c.battletag.clone() };
-                let teams = c.teams.iter().filter(|t| t.valid).count();
-                let text = format!("{who} · {teams} team(s)");
+                let has_team = c.teams.iter().any(|t| t.valid);
+                let has_auth = !c.token.is_empty() || has_team;
+                let mut missing = Vec::new();
+                if c.wishlists && has_team && !addon_flavors.iter().any(|f| f.wishlist) {
+                    missing.push("wishlist");
+                }
+                if c.loot_history && has_team && !addon_flavors.iter().any(|f| f.loot) {
+                    missing.push("loot");
+                }
+                if c.companion && has_auth && !addon_flavors.iter().any(|f| f.companion) {
+                    missing.push("WowauditCompanion");
+                }
+                let (h, text) = if addon_flavors.is_empty() {
+                    (Health::Attention, "No WoW game folder found".to_string())
+                } else if !missing.is_empty() {
+                    (Health::Attention, format!("Missing addon: {}", missing.join(", ")))
+                } else {
+                    let who = if c.battletag.is_empty() { "Not logged in".to_string() } else { c.battletag.clone() };
+                    let teams = c.teams.iter().filter(|t| t.valid).count();
+                    (Health::Ok, format!("{who} · {teams} team(s)"))
+                };
                 drop(c);
-                self.common.set_health(Health::Ok, text);
+                self.common.set_health(h, text);
             }
             Err(e) => {
                 self.common.warn(format!("{e}. It'll try again shortly."));
@@ -720,6 +772,16 @@ impl Service for WowAudit {
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::SYNC
     }
+    fn card_action(&self) -> super::CardAction {
+        let c = self.inner.cfg.lock().unwrap();
+        if c.teams.is_empty() && c.token.is_empty() {
+            super::CardAction::Open(crate::ui::icon::LINK, "Set up")
+        } else if matches!(self.common().health().0, Health::Attention | Health::Error) {
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+        } else {
+            super::CardAction::Run(self.action_icon(), self.action_label())
+        }
+    }
     fn upload_now(&self) {
         let i = self.inner.clone();
         std::thread::spawn(move || {
@@ -747,7 +809,15 @@ impl Service for WowAudit {
                     if !t.url.is_empty() {
                         ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "Open"), &t.url);
                     }
-                    if ui.small_button(crate::ui::ib(crate::ui::icon::TRASH, "Remove")).clicked() {
+                    if crate::ui::confirm_button(
+                        ui,
+                        ("wa-team-rm", n),
+                        true,
+                        crate::ui::icon::TRASH,
+                        "Remove",
+                        "Remove team",
+                        None,
+                    ) {
                         remove = Some(n);
                     }
                 });
@@ -760,9 +830,10 @@ impl Service for WowAudit {
             }
             ui.horizontal(|ui| {
                 let mut st = i.st.lock().unwrap();
-                ui.add(egui::TextEdit::singleline(&mut st.key_input).hint_text("Team API key").password(true).desired_width(260.0));
+                let key_edit = ui.add(egui::TextEdit::singleline(&mut st.key_input).hint_text("Team API key").password(true).desired_width(260.0));
+                let submitted = key_edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
                 let can = !st.key_input.trim().is_empty() && !st.adding_team;
-                if crate::ui::primary(ui, can, crate::ui::icon::LINK, "Add team").clicked() {
+                if (crate::ui::primary(ui, can, crate::ui::icon::LINK, "Add team").clicked() || submitted) && can {
                     let key = std::mem::take(&mut st.key_input);
                     st.adding_team = true;
                     drop(st);
@@ -800,7 +871,7 @@ impl Service for WowAudit {
             } else {
                 ui.horizontal(|ui| {
                     ui.label(format!("Logged in as {}", cfg.battletag));
-                    if ui.small_button(crate::ui::ib(crate::ui::icon::SIGN_OUT, "Log out")).clicked() {
+                    if crate::ui::confirm_button(ui, "wa-logout", true, crate::ui::icon::SIGN_OUT, "Log out", "Confirm log out", None) {
                         let mut c = i.cfg.lock().unwrap();
                         c.token.clear();
                         c.battletag.clear();
@@ -812,49 +883,88 @@ impl Service for WowAudit {
             }
         });
 
-        let (wishlist_status, loot_status, companion_status) = {
+        let (wishlist_status, loot_status, companion_status, addon_flavors) = {
             let st = i.st.lock().unwrap();
-            (st.wishlist_status.clone(), st.loot_status.clone(), st.companion_status.clone())
+            (st.wishlist_status.clone(), st.loot_status.clone(), st.companion_status.clone(), st.addon_flavors.clone())
         };
-        let addon_links = |ui: &mut egui::Ui, curse: &str| {
-            ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "CurseForge"), curse);
-        };
-        let flavors = i.env.flavors();
-        let has = |name: &str| flavors.iter().any(|f| f.addons_dir().join(name).is_dir());
-        let any_gargul = flavors.iter().any(|f| has_gargul(&f.addons_dir()));
+        let has_team = cfg.teams.iter().any(|t| t.valid);
+        let has_auth = !cfg.token.is_empty() || has_team;
+        let miss_wish = cfg.wishlists && has_team && !addon_flavors.is_empty() && !addon_flavors.iter().any(|f| f.wishlist);
+        let miss_loot = cfg.loot_history && has_team && !addon_flavors.is_empty() && !addon_flavors.iter().any(|f| f.loot);
+        let miss_comp = cfg.companion && has_auth && !addon_flavors.is_empty() && !addon_flavors.iter().any(|f| f.companion);
+
+        if addon_flavors.is_empty() && i.env.wow_root().is_none() {
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "No WoW game folders found",
+                "Check your World of Warcraft folder in Settings so Hearthlink can sync wowaudit.",
+                |ui| {
+                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, "Open Settings")).clicked() {
+                        i.env.navigate("settings");
+                    }
+                },
+            );
+        } else if miss_wish || miss_loot || miss_comp {
+            let mut missing_parts = Vec::new();
+            if miss_wish {
+                missing_parts.push("wishlists (RCLootCouncil_wowaudit, SimpleLootCouncil or Gargul_wowaudit)");
+            }
+            if miss_loot {
+                missing_parts.push("loot history (RCLootCouncil_wowaudit or Gargul)");
+            }
+            if miss_comp {
+                missing_parts.push("companion (WowauditCompanion)");
+            }
+            let badges: Vec<(&str, bool, &str)> = addon_flavors
+                .iter()
+                .map(|f| {
+                    let ok = (!miss_wish || f.wishlist) && (!miss_loot || f.loot) && (!miss_comp || f.companion);
+                    (f.name.as_str(), ok, if ok { "ok" } else { "missing addon" })
+                })
+                .collect();
+            ui.add_space(8.0);
+            crate::ui::callout(
+                ui,
+                Health::Attention,
+                "Required wowaudit addon missing",
+                &format!("Missing for enabled sync: {}.", missing_parts.join(" · ")),
+                |ui| {
+                    crate::ui::flavor_badges(ui, &badges);
+                    if miss_wish || miss_loot {
+                        ui.hyperlink_to(
+                            crate::ui::ib(crate::ui::icon::EXTERNAL, "RCLootCouncil - wowaudit"),
+                            "https://www.curseforge.com/wow/addons/rclootcouncil-wowaudit",
+                        );
+                        ui.hyperlink_to(
+                            crate::ui::ib(crate::ui::icon::EXTERNAL, "Gargul"),
+                            "https://www.curseforge.com/wow/addons/gargul",
+                        );
+                    }
+                    if miss_comp {
+                        ui.hyperlink_to(
+                            crate::ui::ib(crate::ui::icon::EXTERNAL, "WowauditCompanion"),
+                            "https://www.curseforge.com/wow/addons/wowaudit-companion",
+                        );
+                    }
+                },
+            );
+        }
 
         crate::ui::section(ui, "Sync", |ui| {
             let mut c = cfg.clone();
             ui.checkbox(&mut c.wishlists, "Wishlists into RCLootCouncil, SimpleLootCouncil or Gargul");
-            if c.wishlists {
-                ui.indent("wa-wish", |ui| {
-                    if !has(RCLC_MODULE) && !SLC_ADDONS.iter().any(|a| has(a)) && !has(GARGUL_MODULE) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.weak("Needs the RCLootCouncil - wowaudit module, SimpleLootCouncil or Gargul_wowaudit.");
-                            addon_links(ui, "https://www.curseforge.com/wow/addons/rclootcouncil-wowaudit");
-                        });
-                    } else if !wishlist_status.is_empty() {
-                        ui.weak(&wishlist_status);
-                    }
-                });
+            if c.wishlists && !wishlist_status.is_empty() && !miss_wish {
+                ui.indent("wa-wish", |ui| ui.weak(&wishlist_status));
             }
             ui.checkbox(&mut c.loot_history, "Loot history from RCLootCouncil or Gargul (last 3 months)");
-            if c.loot_history && !loot_status.is_empty() {
+            if c.loot_history && !loot_status.is_empty() && !miss_loot {
                 ui.indent("wa-loot", |ui| ui.weak(&loot_status));
             }
-            let _ = any_gargul;
             ui.checkbox(&mut c.companion, "WowauditCompanion data");
-            if c.companion {
-                ui.indent("wa-comp", |ui| {
-                    if !has(COMPANION) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.weak("WowauditCompanion is not installed.");
-                            addon_links(ui, "https://www.curseforge.com/wow/addons/wowaudit-companion");
-                        });
-                    } else if !companion_status.is_empty() {
-                        ui.weak(&companion_status);
-                    }
-                });
+            if c.companion && !companion_status.is_empty() && !miss_comp {
+                ui.indent("wa-comp", |ui| ui.weak(&companion_status));
             }
             if (c.wishlists, c.loot_history, c.companion) != (cfg.wishlists, cfg.loot_history, cfg.companion) {
                 let mut g = i.cfg.lock().unwrap();
@@ -866,7 +976,7 @@ impl Service for WowAudit {
                 i.st.lock().unwrap().next_wishlists = 0;
                 i.common.wake();
             }
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if crate::ui::primary(ui, !busy, crate::ui::icon::SYNC, "Sync now").clicked() {
                     self.upload_now();

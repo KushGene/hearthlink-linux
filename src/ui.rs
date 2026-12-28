@@ -1,8 +1,8 @@
 use crate::core::{self, Env, Health, Level};
-use crate::services::{Meta, Service};
+use crate::services::{CardAction, Meta, Service};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -94,22 +94,247 @@ pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).small().color(MUTED)).wrap());
 }
 
-/// Name/value rows; a value with a third element shows it on hover. Values with line breaks
-/// are shown whole, one line under the other.
-pub fn facts(ui: &mut egui::Ui, id: &str, rows: &[(&str, String, Option<String>)]) {
+/// Replaces a leading `$HOME` prefix with `~` (only on a path boundary).
+pub fn shorten_home(path: &str) -> String {
+    if let Some(home) = dirs::home_dir() {
+        let h = home.to_string_lossy();
+        let h = h.trim_end_matches('/');
+        if !h.is_empty() && h != "/" {
+            if path == h {
+                return "~".to_string();
+            }
+            if let Some(rest) = path.strip_prefix(h).filter(|r| r.starts_with('/')) {
+                return format!("~{rest}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+/// A clickable filesystem path that shortens `$HOME` to `~` and opens in the file manager.
+pub fn open_folder_link(ui: &mut egui::Ui, path: &Path) {
+    let full = path.display().to_string();
+    let short = shorten_home(&full);
+    let r = ui.add(
+        egui::Label::new(RichText::new(short).color(Color32::from_gray(225)).underline())
+            .truncate()
+            .sense(egui::Sense::click()),
+    );
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if r.on_hover_text(format!("{full}\nClick to open folder")).clicked() {
+        let _ = open::that(path);
+    }
+}
+
+/// Value of a row in [`facts_rich`].
+pub enum FactValue {
+    Text(String, Option<String>),
+    Path(PathBuf),
+}
+
+/// Name/value rows with optional clickable folder paths.
+pub fn facts_rich(ui: &mut egui::Ui, id: &str, rows: &[(&str, FactValue)]) {
     egui::Grid::new(id).num_columns(2).spacing(egui::vec2(18.0, 6.0)).show(ui, |ui| {
-        for (key, value, tip) in rows {
+        for (key, value) in rows {
             ui.label(RichText::new(*key).color(MUTED));
-            // Several lines (a list) wrap; a single value is cut to the width, whole on hover.
-            let label = egui::Label::new(value.as_str());
-            let r = ui.add(if value.contains('\n') { label.wrap() } else { label.truncate() });
-            match tip {
-                Some(t) if t != value => r.on_hover_text(t),
-                _ => r.on_hover_text(value.as_str()),
-            };
+            match value {
+                FactValue::Text(v, tip) => {
+                    let label = egui::Label::new(v.as_str());
+                    let r = ui.add(if v.contains('\n') { label.wrap() } else { label.truncate() });
+                    match tip {
+                        Some(t) if t != v => r.on_hover_text(t),
+                        _ => r.on_hover_text(v.as_str()),
+                    };
+                }
+                FactValue::Path(p) => open_folder_link(ui, p),
+            }
             ui.end_row();
         }
     });
+}
+
+/// Unified callout banner for warnings, errors, and info notices.
+pub fn callout(ui: &mut egui::Ui, h: Health, title: &str, body: &str, actions: impl FnOnce(&mut egui::Ui)) {
+    let (fill, stroke, title_color, glyph) = match h {
+        Health::Attention => (
+            Color32::from_rgb(0x2A, 0x22, 0x0E),
+            ACCENT.gamma_multiply(0.5),
+            ACCENT,
+            icon::WARNING,
+        ),
+        Health::Error => {
+            let c = health_color(Health::Error);
+            (Color32::from_rgb(0x2B, 0x15, 0x17), c.gamma_multiply(0.55), c, icon::X)
+        }
+        _ => {
+            let c = health_color(Health::Busy);
+            (
+                Color32::from_rgb(0x16, 0x20, 0x2C),
+                c.gamma_multiply(0.45),
+                Color32::from_rgb(0x8C, 0xC4, 0xFF),
+                icon::INFO,
+            )
+        }
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(ib(glyph, title)).strong().color(title_color));
+            if !body.is_empty() {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(body).color(Color32::from_gray(225))).wrap());
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(actions);
+        });
+}
+
+/// Compact per-flavor addon status chips (`(label, ok, detail)`).
+pub fn flavor_badges(ui: &mut egui::Ui, items: &[(&str, bool, &str)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for (label, ok, detail) in items {
+            let c = if *ok { health_color(Health::Ok) } else { ACCENT };
+            let glyph = if *ok { icon::CHECK } else { icon::WARNING };
+            let text = if detail.is_empty() {
+                format!("{glyph} {label}")
+            } else {
+                format!("{glyph} {label}: {detail}")
+            };
+            egui::Frame::new()
+                .fill(c.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0, c.gamma_multiply(0.45)))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).small().color(if *ok { Color32::from_gray(230) } else { ACCENT }));
+                });
+        }
+    });
+}
+
+/// Two-step inline confirmation button for destructive actions.
+/// Returns `true` only when the user clicks the confirmation button.
+pub fn confirm_button(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    enabled: bool,
+    icon_glyph: &str,
+    label: &str,
+    confirm_label: &str,
+    hover: Option<&str>,
+) -> bool {
+    let pid = ui.make_persistent_id(("confirm", id));
+    let pending = ui.data(|d| d.get_temp::<bool>(pid).unwrap_or(false));
+    if !enabled {
+        if pending {
+            ui.data_mut(|d| d.remove::<bool>(pid));
+        }
+        let mut r = ui.add_enabled(false, egui::Button::new(ib(icon_glyph, label)).small());
+        if let Some(h) = hover {
+            r = r.on_hover_text(h);
+        }
+        let _ = r;
+        return false;
+    }
+    if pending {
+        let mut confirmed = false;
+        let err = health_color(Health::Error);
+        if ui
+            .add(
+                egui::Button::new(RichText::new(ib(icon::WARNING, confirm_label)).color(Color32::WHITE).strong())
+                    .fill(err.gamma_multiply(0.75))
+                    .stroke(Stroke::new(1.0, err))
+                    .small(),
+            )
+            .clicked()
+        {
+            ui.data_mut(|d| d.remove::<bool>(pid));
+            confirmed = true;
+        }
+        if ui.small_button("Cancel").clicked() {
+            ui.data_mut(|d| d.remove::<bool>(pid));
+        }
+        confirmed
+    } else {
+        let mut r = ui.add(egui::Button::new(ib(icon_glyph, label)).small());
+        if let Some(h) = hover {
+            r = r.on_hover_text(h);
+        }
+        if r.clicked() {
+            ui.data_mut(|d| d.insert_temp(pid, true));
+        }
+        false
+    }
+}
+
+/// Column definition for [`full_width_table`].
+pub struct TableCol {
+    pub label: &'static str,
+    /// Relative width weight (converted to fraction of available row width).
+    pub weight: f32,
+    pub right_align: bool,
+}
+
+/// Renders a header row and full-width zebra-striped rows across `ui.available_width()`.
+pub fn full_width_table<T>(
+    ui: &mut egui::Ui,
+    cols: &[TableCol],
+    rows: &[T],
+    mut draw_cell: impl FnMut(&mut egui::Ui, usize, &T),
+) {
+    let total_w: f32 = cols.iter().map(|c| c.weight).sum();
+    let pad_x = 8.0;
+    let gap = 10.0;
+    let row_layout = |ui: &mut egui::Ui, cell: &mut dyn FnMut(&mut egui::Ui, usize)| {
+        let inner_w = (ui.available_width() - gap * (cols.len().saturating_sub(1) as f32)).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (ci, col) in cols.iter().enumerate() {
+                let cw = inner_w * (col.weight / total_w);
+                let align = if col.right_align { egui::Align::Max } else { egui::Align::Min };
+                ui.allocate_ui_with_layout(egui::vec2(cw, 20.0), egui::Layout::left_to_right(align), |ui| {
+                    ui.set_width(cw);
+                    if col.right_align {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            cell(ui, ci);
+                        });
+                    } else {
+                        cell(ui, ci);
+                    }
+                });
+            }
+        });
+    };
+
+    // Header
+    egui::Frame::new().inner_margin(Margin::symmetric(pad_x as i8, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        row_layout(ui, &mut |ui, ci| {
+            ui.label(RichText::new(cols[ci].label).small().strong().color(MUTED));
+        });
+    });
+    let sep = ui.available_rect_before_wrap();
+    ui.painter().line_segment(
+        [egui::pos2(sep.left(), sep.top()), egui::pos2(sep.right(), sep.top())],
+        Stroke::new(1.0, CARD_STROKE),
+    );
+    ui.add_space(2.0);
+
+    // Rows
+    for (ri, item) in rows.iter().enumerate() {
+        let fill = if ri % 2 == 1 { Color32::from_rgb(0x20, 0x23, 0x29) } else { Color32::TRANSPARENT };
+        egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(Margin::symmetric(pad_x as i8, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            row_layout(ui, &mut |ui, ci| draw_cell(ui, ci, item));
+        });
+    }
 }
 
 /// Versions, paths, logs and links: a closed "Details" card, so the page stays calm.
@@ -204,20 +429,19 @@ pub struct App {
     pub show_window: Arc<AtomicBool>,
     pub quit: Arc<AtomicBool>,
     root_text: String,
+    root_error: Option<String>,
+    picking_folder: Arc<AtomicBool>,
+    picked_folder: Arc<Mutex<Option<PathBuf>>>,
     wayland: bool,
     disk: Arc<Mutex<DiskInfo>>,
     disk_loading: Arc<AtomicBool>,
     /// Narrow window: the sidebar shows icons only.
     compact: bool,
-    /// A page the tray asked for (a service id).
-    goto: Goto,
     /// A tray host answered: closing can hide the window into it.
     tray: bool,
+    /// Activity log filter per service: true = warnings & errors only.
+    log_issues_only: HashMap<&'static str, bool>,
 }
-
-/// Which page to show next: a service id, "overview" or "settings" (from the tray or
-/// `hearthlink --page`).
-pub type Goto = Arc<Mutex<Option<String>>>;
 
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -290,7 +514,6 @@ impl App {
         show_window: Arc<AtomicBool>,
         quit: Arc<AtomicBool>,
         wayland: bool,
-        goto: Goto,
         tray: bool,
     ) -> Self {
         *env.ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
@@ -319,12 +542,15 @@ impl App {
             show_window,
             quit,
             root_text,
+            root_error: None,
+            picking_folder: Arc::new(AtomicBool::new(false)),
+            picked_folder: Arc::new(Mutex::new(None)),
             wayland,
             disk: Default::default(),
             disk_loading: Default::default(),
             compact: false,
-            goto,
             tray,
+            log_issues_only: HashMap::new(),
         }
     }
 
@@ -476,6 +702,125 @@ impl App {
         }
     }
 
+    fn overview_grid(&mut self, ui: &mut egui::Ui, items: &[(usize, Arc<dyn Service>)]) {
+        let width = ui.available_width();
+        let cols = if width > 680.0 { 2 } else { 1 };
+        let gap = 12.0;
+        let card_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
+        for row in items.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (i, s) in row {
+                    let i = *i;
+                    let m = s.meta();
+                    let (h, text) = s.common().health();
+                    let enabled = s.enabled();
+                    let busy = s.common().is_busy();
+                    let top_id = ui.scope_id().with(("card-top", m.id));
+                    let tail_id = ui.scope_id().with(("card-tail", m.id));
+                    let card_hovered = ui.ctx().read_response(top_id).is_some_and(|r| r.hovered())
+                        || ui.ctx().read_response(tail_id).is_some_and(|r| r.hovered());
+                    let frame = egui::Frame::new()
+                        .fill(if card_hovered { Color32::from_rgb(0x20, 0x23, 0x28) } else { CARD })
+                        .stroke(Stroke::new(1.0, if card_hovered { Color32::from_rgb(0x3B, 0x40, 0x49) } else { CARD_STROKE }))
+                        .corner_radius(12.0)
+                        .inner_margin(Margin::same(16));
+                    ui.allocate_ui_with_layout(egui::vec2(card_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        frame.show(ui, |ui| {
+                            ui.set_width(card_w - 34.0);
+                            let top_inner = ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    if let Some(t) = self.icons.get(m.id) {
+                                        let img = egui::Image::new(t).fit_to_exact_size(egui::vec2(36.0, 36.0)).corner_radius(9.0);
+                                        ui.add(if enabled { img } else { img.tint(Color32::from_gray(110)) });
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        let name = RichText::new(m.name).strong().size(15.5);
+                                        ui.label(if enabled { name.color(Color32::WHITE) } else { name.color(MUTED) });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if busy && enabled {
+                                                ui.add(egui::Spinner::new().size(11.0).color(health_color(Health::Busy)));
+                                            } else {
+                                                dot(ui, health_color(if enabled { h } else { Health::Off }));
+                                            }
+                                            let status = if enabled { text.clone() } else { "Turned off".into() };
+                                            ui.add(egui::Label::new(RichText::new(&status).color(Color32::from_gray(200))).truncate()).on_hover_text(&status);
+                                        });
+                                    });
+                                });
+                                if enabled && self.upstream_newer(s.as_ref()).is_some() {
+                                    ui.add_space(2.0);
+                                    hint(ui, &ib(icon::WARNING, &format!("A newer {} is out", m.upstream_app)));
+                                }
+                            });
+                            let top_resp = ui.interact(top_inner.response.rect, top_id, egui::Sense::click());
+                            if top_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if top_resp.clicked() {
+                                self.page = Page::Service(i);
+                            }
+                            ui.add_space(10.0);
+                            let mut action_end_x = ui.min_rect().left();
+                            let bottom = ui.horizontal(|ui| {
+                                if enabled {
+                                    match s.card_action() {
+                                        CardAction::Run(ic, label) => {
+                                            let mut btn = egui::Button::new(ib(ic, label));
+                                            if s.has_pending() && !busy {
+                                                btn = btn.stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.65)));
+                                            }
+                                            let r = ui.add_enabled(!busy, btn);
+                                            action_end_x = r.rect.right();
+                                            if r.clicked() {
+                                                s.upload_now();
+                                            }
+                                        }
+                                        CardAction::Open(ic, label) => {
+                                            let r = ui.add(
+                                                egui::Button::new(RichText::new(ib(ic, label)).color(ACCENT))
+                                                    .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.55))),
+                                            );
+                                            action_end_x = r.rect.right();
+                                            if r.clicked() {
+                                                self.page = Page::Service(i);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let r = ui.button(ib(icon::POWER, "Turn on"));
+                                    action_end_x = r.rect.right();
+                                    if r.clicked() {
+                                        s.set_enabled(true);
+                                    }
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(icon::ARROW_RIGHT).size(15.0).color(if card_hovered { Color32::WHITE } else { MUTED }));
+                                });
+                            });
+                            let tail_rect = egui::Rect::from_min_max(
+                                egui::pos2(action_end_x + 4.0, bottom.response.rect.top()),
+                                bottom.response.rect.max,
+                            );
+                            if tail_rect.width() > 4.0 {
+                                let tail_resp = ui.interact(tail_rect, tail_id, egui::Sense::click()).on_hover_text("Open");
+                                if tail_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if tail_resp.clicked() {
+                                    self.page = Page::Service(i);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(gap - 7.0);
+        }
+    }
+
     fn overview(&mut self, ui: &mut egui::Ui) {
         let on: Vec<_> = self.services.iter().filter(|s| s.enabled()).cloned().collect();
         let trouble = on.iter().filter(|s| matches!(s.common().health().0, Health::Error | Health::Attention)).count();
@@ -485,82 +830,54 @@ impl App {
             (n, 1) => format!("{n} of {} services on · 1 needs a look", self.services.len()),
             (n, t) => format!("{n} of {} services on · {t} need a look", self.services.len()),
         };
-        self.page_header(ui, "Overview", &subtitle);
+        let can_upload_all = self.services.iter().any(|s| s.enabled() && s.in_upload_all() && !s.common().is_busy());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                self.page_header(ui, "Overview", &subtitle);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !on.is_empty()
+                    && ui
+                        .add_enabled(can_upload_all, egui::Button::new(ib(icon::SYNC, "Sync all")))
+                        .on_hover_text("Run upload/sync for all enabled services")
+                        .clicked()
+                {
+                    for s in self.services.iter().filter(|s| s.enabled() && s.in_upload_all() && !s.common().is_busy()) {
+                        s.upload_now();
+                    }
+                }
+            });
+        });
         self.update_banner(ui);
         if wow_running_cached() {
             ui.add_space(6.0);
             hint(ui, &ib(icon::INFO, "WoW is running. Uploads that need the game closed wait until you quit."));
         }
-        ui.add_space(8.0);
-        let width = ui.available_width();
-        let cols = if width > 720.0 { 2 } else { 1 };
-        let gap = 12.0;
-        let card_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
-        let services = self.services.clone();
-        for row in services.chunks(cols).enumerate() {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (j, s) in row.1.iter().enumerate() {
-                    let i = row.0 * cols + j;
-                    let m = s.meta();
-                    let (h, text) = s.common().health();
-                    let enabled = s.enabled();
-                    let busy = s.common().is_busy();
-                    // Top-down inside: the row around the cards is horizontal.
-                    ui.allocate_ui_with_layout(egui::vec2(card_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        card_frame().show(ui, |ui| {
-                            ui.set_width(card_w - 34.0);
-                            ui.horizontal(|ui| {
-                                if let Some(t) = self.icons.get(m.id) {
-                                    let img = egui::Image::new(t).fit_to_exact_size(egui::vec2(36.0, 36.0)).corner_radius(9.0);
-                                    ui.add(if enabled { img } else { img.tint(Color32::from_gray(110)) });
-                                }
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    let name = RichText::new(m.name).strong().size(15.5);
-                                    let r = ui.add(egui::Label::new(if enabled { name.color(Color32::WHITE) } else { name.color(MUTED) }).sense(egui::Sense::click()));
-                                    if r.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if r.clicked() {
-                                        self.page = Page::Service(i);
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if busy && enabled {
-                                            ui.add(egui::Spinner::new().size(11.0).color(health_color(Health::Busy)));
-                                        } else {
-                                            dot(ui, health_color(if enabled { h } else { Health::Off }));
-                                        }
-                                        let status = if enabled { text.clone() } else { "Turned off".into() };
-                                        ui.add(egui::Label::new(RichText::new(&status).color(Color32::from_gray(200))).truncate()).on_hover_text(&status);
-                                    });
-                                });
-                            });
-                            if enabled && self.upstream_newer(s.as_ref()).is_some() {
-                                ui.add_space(2.0);
-                                hint(ui, &ib(icon::WARNING, &format!("A newer {} is out", m.upstream_app)));
-                            }
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if enabled {
-                                    if ui.add_enabled(!busy, egui::Button::new(ib(s.action_icon(), s.action_label()))).clicked() {
-                                        s.upload_now();
-                                    }
-                                } else if ui.button(ib(icon::POWER, "Turn on")).clicked() {
-                                    s.set_enabled(true);
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(egui::Button::new(RichText::new(icon::ARROW_RIGHT).size(15.0)).frame(false)).on_hover_text("Open").clicked() {
-                                        self.page = Page::Service(i);
-                                    }
-                                });
-                            });
-                        });
-                    });
-                }
-            });
-            ui.add_space(gap - 7.0);
+        ui.add_space(10.0);
+        let active: Vec<(usize, Arc<dyn Service>)> = self
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.enabled())
+            .map(|(i, s)| (i, s.clone()))
+            .collect();
+        let off: Vec<(usize, Arc<dyn Service>)> = self
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.enabled())
+            .map(|(i, s)| (i, s.clone()))
+            .collect();
+        if !active.is_empty() {
+            self.overview_grid(ui, &active);
+        }
+        if !off.is_empty() {
+            if !active.is_empty() {
+                ui.add_space(12.0);
+                ui.label(RichText::new("TURNED OFF").small().strong().color(MUTED));
+                ui.add_space(6.0);
+            }
+            self.overview_grid(ui, &off);
         }
     }
 
@@ -586,16 +903,45 @@ impl App {
             ui.hyperlink_to(ib(icon::EXTERNAL, "Website"), m.website);
         });
         let (h, text) = s.common().health();
+        let busy = s.common().is_busy();
         ui.add_space(8.0);
-        pill(ui, if s.enabled() { h } else { Health::Off }, &text, s.common().is_busy());
+        pill(ui, if s.enabled() { h } else { Health::Off }, &text, busy);
         if !s.enabled() {
             ui.add_space(10.0);
             ui.label(RichText::new("Turned off. Use the switch at the top right to turn it on.").color(MUTED));
             return;
         }
+        if h == Health::Error && !busy {
+            let err_msg = s
+                .common()
+                .last_error()
+                .unwrap_or_else(|| text.replace(" (see Activity)", ""));
+            ui.add_space(8.0);
+            callout(ui, Health::Error, "Something went wrong", &err_msg, |ui| {
+                if ui.small_button(ib(icon::SYNC, "Retry")).clicked() {
+                    if s.in_upload_all() {
+                        s.upload_now();
+                    } else {
+                        s.common().wake();
+                    }
+                }
+            });
+        }
+        if let Some(reload_msg) = s.common().reload_hint() {
+            ui.add_space(8.0);
+            callout(ui, Health::Idle, "In-game reload needed", &reload_msg, |ui| {
+                if ui.small_button(ib(icon::CHECK, "Got it")).clicked() {
+                    s.common().clear_reload_hint();
+                }
+            });
+        }
         self.upstream_notice(ui, s.as_ref());
         s.ui(ui);
         let common = s.common().clone();
+        let log_snapshot = common.log.lock().unwrap().clone();
+        let issue_count = log_snapshot.iter().filter(|l| matches!(l.level, Level::Warn | Level::Error)).count();
+        let issues_only = *self.log_issues_only.get(m.id).unwrap_or(&false);
+        let mut next_issues_only = issues_only;
         section_with(
             ui,
             "Activity",
@@ -616,15 +962,39 @@ impl App {
                     ui.ctx().copy_text(format!("{} {}\n{text}\n", m.name, env!("CARGO_PKG_VERSION")));
                     common.info("Activity log copied to the clipboard.");
                 }
+                let filter_label = if issue_count > 0 {
+                    format!("{}  Issues ({issue_count})", icon::WARNING)
+                } else {
+                    "Issues".to_string()
+                };
+                let mut fb = egui::Button::new(if issues_only {
+                    RichText::new(filter_label).color(ACCENT_TEXT).strong()
+                } else if issue_count > 0 {
+                    RichText::new(filter_label).color(ACCENT)
+                } else {
+                    RichText::new(filter_label).color(MUTED)
+                })
+                .small();
+                if issues_only {
+                    fb = fb.fill(ACCENT).stroke(Stroke::NONE);
+                }
+                if ui.add(fb).on_hover_text("Show warnings and errors only").clicked() {
+                    next_issues_only = !issues_only;
+                }
             },
             |ui| {
-                let log = common.log.lock().unwrap().clone();
-                if log.is_empty() {
-                    ui.label(RichText::new("Nothing yet.").color(MUTED));
+                let shown: Vec<_> = log_snapshot
+                    .iter()
+                    .filter(|l| !issues_only || matches!(l.level, Level::Warn | Level::Error))
+                    .take(200)
+                    .collect();
+                if shown.is_empty() {
+                    let empty_msg = if issues_only { "No warnings or errors." } else { "Nothing yet." };
+                    ui.label(RichText::new(empty_msg).color(MUTED));
                 }
                 egui::ScrollArea::vertical().max_height(220.0).id_salt(m.id).auto_shrink([false, true]).show(ui, |ui| {
                     use egui::text::{LayoutJob, TextFormat};
-                    for l in log.iter().take(200) {
+                    for l in shown {
                         let (glyph, color) = match l.level {
                             Level::Info => (icon::INFO, MUTED),
                             Level::Good => (icon::CHECK, health_color(Health::Ok)),
@@ -644,6 +1014,9 @@ impl App {
                 });
             },
         );
+        if next_issues_only != issues_only {
+            self.log_issues_only.insert(m.id, next_issues_only);
+        }
     }
 
     /// On the overview: only when there is something to do about Hearthlink itself.
@@ -734,29 +1107,25 @@ impl App {
             });
             return;
         }
-        egui::Frame::new()
-            .fill(Color32::from_rgb(0x2A, 0x22, 0x0E))
-            .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.5)))
-            .corner_radius(10.0)
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(ib(icon::WARNING, &format!("{} {latest} is out", m.upstream_app))).strong().color(ACCENT));
-                ui.label(format!("Hearthlink follows {}. If something changed, it may not be in here yet.", m.ported_version));
-                if let Some(n) = &up.notes {
-                    ui.collapsing("What's new upstream", |ui| {
-                        ui.label(n);
-                    });
+        callout(
+            ui,
+            Health::Attention,
+            &format!("{} {latest} is out", m.upstream_app),
+            &format!("Hearthlink follows {}. If something changed, it may not be in here yet.", m.ported_version),
+            |ui| {
+                if ui.small_button(ib(icon::CHECK, "Got it")).clicked() {
+                    self.env.config.write().unwrap().dismissed_upstream.insert(m.id.to_string(), latest.clone());
+                    self.env.save();
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button(ib(icon::CHECK, "Got it")).clicked() {
-                        self.env.config.write().unwrap().dismissed_upstream.insert(m.id.to_string(), latest.clone());
-                        self.env.save();
-                    }
-                    ui.hyperlink_to(ib(icon::EXTERNAL, "Official app"), m.upstream_url);
-                    ui.hyperlink_to(ib(icon::EXTERNAL, "Hearthlink releases"), "https://github.com/KushGene/hearthlink-linux/releases");
-                });
+                ui.hyperlink_to(ib(icon::EXTERNAL, "Official app"), m.upstream_url);
+                ui.hyperlink_to(ib(icon::EXTERNAL, "Hearthlink releases"), "https://github.com/KushGene/hearthlink-linux/releases");
+            },
+        );
+        if let Some(n) = &up.notes {
+            ui.collapsing("What's new upstream", |ui| {
+                ui.label(n);
             });
+        }
     }
 
     /// Refreshes the Settings page's disk facts in the background (at most every 15 s).
@@ -790,38 +1159,114 @@ impl App {
         self.page_header(ui, "Settings", "");
         let first = !self.env.config.read().unwrap().first_run_done;
         if first {
-            ui.label(RichText::new("Welcome! Check your World of Warcraft folder below, then turn on the services you use.").color(ACCENT));
+            ui.add_space(8.0);
+            callout(
+                ui,
+                Health::Attention,
+                "Welcome to Hearthlink",
+                "Check your World of Warcraft folder below, then turn on the services you use.",
+                |ui| {
+                    if primary(ui, true, icon::CHECK, "Done, go to the overview").clicked() {
+                        self.env.config.write().unwrap().first_run_done = true;
+                        self.env.save();
+                        self.page = Page::Overview;
+                    }
+                },
+            );
         }
         let mut use_root: Option<PathBuf> = None;
+        if let Some(picked) = self.picked_folder.lock().unwrap().take() {
+            self.root_text = picked.display().to_string();
+            match crate::core::wow::normalize_root(&picked) {
+                Some(root) => {
+                    self.root_error = None;
+                    use_root = Some(root);
+                }
+                None => {
+                    self.root_error = Some(format!("No World of Warcraft game folders found in {}", shorten_home(&picked.display().to_string())));
+                }
+            }
+        }
+        let current_root = self.env.wow_root();
+        let picking = self.picking_folder.load(Ordering::SeqCst);
         section(ui, "World of Warcraft folder", |ui| {
-            ui.add(
+            let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.root_text)
                     .desired_width(ui.available_width())
                     .hint_text("/home/you/Games/World of Warcraft")
                     .margin(Margin::symmetric(8, 6)),
             );
+            if edit.changed() {
+                self.root_error = None;
+            }
+            let submitted = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let trimmed = self.root_text.trim().to_string();
+            let dirty = !trimmed.is_empty()
+                && current_root.as_ref().map(|p| p.display().to_string()).as_deref() != Some(trimmed.as_str());
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if primary(ui, true, icon::FOLDER, "Use this folder").clicked() {
-                    match crate::core::wow::normalize_root(std::path::Path::new(self.root_text.trim())) {
-                        Some(root) => use_root = Some(root),
-                        None => self.root_text = format!("{} (no WoW game folders in there)", self.root_text.trim()),
+                let apply_clicked = if dirty {
+                    primary(ui, true, icon::CHECK, "Use this folder").clicked()
+                } else {
+                    ui.add_enabled(false, egui::Button::new(ib(icon::CHECK, "Saved"))).clicked()
+                };
+                if (apply_clicked || submitted) && !trimmed.is_empty() {
+                    match crate::core::wow::normalize_root(Path::new(&trimmed)) {
+                        Some(root) => {
+                            self.root_error = None;
+                            use_root = Some(root);
+                        }
+                        None => {
+                            self.root_error = Some("No World of Warcraft game folders found in that path.".to_string());
+                        }
                     }
                 }
+                if ui.add_enabled(!picking, egui::Button::new(ib(icon::FOLDER, if picking { "Picking…" } else { "Browse…" }))).clicked() {
+                    self.picking_folder.store(true, Ordering::SeqCst);
+                    let initial = current_root.clone();
+                    let out = self.picked_folder.clone();
+                    let flag = self.picking_folder.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        if let Some(p) = core::dialog::pick_folder("Select World of Warcraft folder", initial.as_deref()) {
+                            *out.lock().unwrap() = Some(p);
+                        }
+                        flag.store(false, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    });
+                }
             });
+            if let Some(err) = &self.root_error {
+                ui.add_space(2.0);
+                ui.colored_label(health_color(Health::Error), ib(icon::WARNING, err));
+            }
             let d = self.disk.lock().unwrap();
             if !d.found.is_empty() {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(RichText::new("Found on this PC").small().strong().color(MUTED));
                 for f in &d.found {
+                    let is_active = current_root.as_ref() == Some(f);
                     ui.horizontal(|ui| {
-                        if ui.small_button("Use").clicked() {
+                        if is_active {
+                            let c = health_color(Health::Ok);
+                            egui::Frame::new()
+                                .fill(c.gamma_multiply(0.14))
+                                .stroke(Stroke::new(1.0, c.gamma_multiply(0.45)))
+                                .corner_radius(6.0)
+                                .inner_margin(Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(ib(icon::CHECK, "Active")).small().color(c));
+                                });
+                        } else if ui.small_button("Use").clicked() {
+                            self.root_error = None;
                             use_root = Some(f.clone());
                         }
-                        ui.label(f.display().to_string());
+                        let full = f.display().to_string();
+                        ui.label(shorten_home(&full)).on_hover_text(full);
                     });
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             if d.at == 0 {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -848,6 +1293,7 @@ impl App {
         });
         if let Some(root) = use_root {
             self.root_text = root.display().to_string();
+            self.root_error = None;
             self.env.config.write().unwrap().wow_root = Some(root);
             self.env.save();
             self.disk.lock().unwrap().at = 0;
@@ -856,20 +1302,35 @@ impl App {
             }
         }
         section(ui, "Services", |ui| {
-            for s in &self.services {
+            let count = self.services.len();
+            for (idx, s) in self.services.iter().enumerate() {
                 let mut on = s.enabled();
                 ui.horizontal(|ui| {
                     if let Some(t) = self.icons.get(s.meta().id) {
-                        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(22.0, 22.0)).corner_radius(5.0));
+                        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(28.0, 28.0)).corner_radius(6.0));
                     }
-                    ui.label(RichText::new(s.meta().name).strong());
+                    ui.add_space(4.0);
+                    let text_w = (ui.available_width() - 60.0).max(120.0);
+                    ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(s.meta().name).strong().color(Color32::WHITE));
+                        ui.add(egui::Label::new(RichText::new(s.meta().tagline).small().color(MUTED)).wrap());
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toggle(ui, &mut on).changed() {
                             s.set_enabled(on);
                         }
-                        ui.add(egui::Label::new(RichText::new(s.meta().tagline).color(MUTED)).truncate());
                     });
                 });
+                if idx + 1 < count {
+                    ui.add_space(6.0);
+                    let r = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [egui::pos2(r.left(), r.top()), egui::pos2(r.right(), r.top())],
+                        Stroke::new(1.0, Color32::from_rgb(0x23, 0x26, 0x2C)),
+                    );
+                    ui.add_space(6.0);
+                }
             }
         });
         section(ui, "Tray and startup", |ui| {
@@ -955,10 +1416,11 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let off = Color32::from_rgb(0x3A, 0x3E, 0x46);
-    let bg = off.lerp_to_gamma(health_color(Health::Ok), t);
+    let bg = off.lerp_to_gamma(ACCENT, t);
     ui.painter().rect_filled(rect, 12.0, bg);
     let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    let knob = Color32::from_gray(235).lerp_to_gamma(ACCENT_TEXT, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, knob);
     resp
 }
 
@@ -978,7 +1440,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             std::process::exit(0);
         }
-        if let Some(id) = self.goto.lock().unwrap().take() {
+        if let Some(id) = self.env.goto.lock().unwrap().take() {
             match id.as_str() {
                 "overview" => self.page = Page::Overview,
                 "settings" => self.page = Page::Settings,
@@ -1012,16 +1474,43 @@ impl eframe::App for App {
         let pad = if self.compact { 14 } else { 24 };
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(pad, 0))).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(20.0);
-                match self.page {
-                    Page::Overview => self.overview(ui),
-                    Page::Service(i) => self.service_page(ui, i),
-                    Page::Settings => self.settings(ui),
-                }
-                ui.add_space(20.0);
+                let content_w = ui.available_width().min(920.0);
+                let side_pad = ((ui.available_width() - content_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.allocate_ui_with_layout(egui::vec2(content_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(content_w);
+                        ui.add_space(20.0);
+                        match self.page {
+                            Page::Overview => self.overview(ui),
+                            Page::Service(i) => self.service_page(ui, i),
+                            Page::Settings => self.settings(ui),
+                        }
+                        ui.add_space(20.0);
+                    });
+                });
             });
         });
         // Status changes come from worker threads; keep the clock-like texts fresh too.
         ctx.request_repaint_after(std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten_home;
+
+    #[test]
+    fn shortens_home_prefix_on_boundary() {
+        let Some(home) = dirs::home_dir() else { return };
+        let h = home.to_string_lossy();
+        let h = h.trim_end_matches('/');
+        if h.is_empty() || h == "/" {
+            return;
+        }
+        assert_eq!(shorten_home(h), "~");
+        assert_eq!(shorten_home(&format!("{h}/Games/World of Warcraft")), "~/Games/World of Warcraft");
+        assert_eq!(shorten_home(&format!("{h}2/Games")), format!("{h}2/Games"));
+        assert_eq!(shorten_home("/opt/games/wow"), "/opt/games/wow");
     }
 }
