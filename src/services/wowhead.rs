@@ -418,6 +418,31 @@ fn ignore_entry(e: &DbEntry, header_size: usize) -> bool {
     (e.file_id == 0xDF2F53CF || e.file_id == 0xAFC190D1) && e.raw.len() == header_size && e.push_id == -1
 }
 
+/// Keeps only one winning entry per `(file_id, entry_id)`: the highest `push_id`,
+/// breaking ties in favor of the latest record in the append-only `DBCache.bin`.
+/// Ignored placeholder entries are excluded.
+fn select_newest_db_entries(entries: Vec<DbEntry>, header_size: usize) -> Vec<DbEntry> {
+    let mut best: HashMap<(u32, u32), (i32, usize)> = HashMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if ignore_entry(e, header_size) {
+            continue;
+        }
+        let k = (e.file_id, e.entry_id);
+        match best.get(&k) {
+            Some((p, _)) if e.push_id < *p => {}
+            _ => {
+                best.insert(k, (e.push_id, idx));
+            }
+        }
+    }
+    entries
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, e)| !ignore_entry(e, header_size) && best.get(&(e.file_id, e.entry_id)).is_some_and(|(_, win)| win == idx))
+        .map(|(_, e)| e)
+        .collect()
+}
+
 fn load_dbcaches(game: &GameFolder) -> Vec<DbCacheFile> {
     let mut out = Vec::new();
     let root = game.flavor.path.join("Cache").join("ADB");
@@ -425,24 +450,8 @@ fn load_dbcaches(game: &GameFolder) -> Vec<DbCacheFile> {
         let path = root.join(locale).join("DBCache.bin");
         let Some((header, build, hsize, entries)) = read_dbcache(&path) else { continue };
         let mut manifest = Manifest::open("dbcache", "DBCache", game.branch.short, locale, build);
-        // Only the newest push of each record counts.
-        let mut newest: HashMap<(u32, u32), i32> = HashMap::new();
+        let entries = select_newest_db_entries(entries, hsize);
         for e in &entries {
-            if ignore_entry(e, hsize) {
-                continue;
-            }
-            let k = (e.file_id, e.entry_id);
-            match newest.get(&k) {
-                Some(p) if e.push_id <= *p => {}
-                _ => {
-                    newest.insert(k, e.push_id);
-                }
-            }
-        }
-        for e in &entries {
-            if ignore_entry(e, hsize) || newest.get(&(e.file_id, e.entry_id)) != Some(&e.push_id) {
-                continue;
-            }
             manifest.update(e.file_id, e.entry_id, md5(&e.raw));
         }
         out.push(DbCacheFile { path, locale: locale.into(), header, entries, header_size: hsize, manifest });
@@ -452,21 +461,16 @@ fn load_dbcaches(game: &GameFolder) -> Vec<DbCacheFile> {
 
 fn pack_dbcache(f: &mut DbCacheFile) -> (Vec<u8>, usize) {
     let mut out = f.header.clone();
-    let mut sent: HashSet<(u32, u32, i32)> = HashSet::new();
     let mut n = 0;
     for e in &f.entries {
-        let k = (e.file_id, e.entry_id, e.push_id);
-        if sent.contains(&k) || ignore_entry(e, f.header_size) {
+        if ignore_entry(e, f.header_size) {
             continue;
         }
-        sent.insert(k);
         if f.manifest.should_upload(e.file_id, e.entry_id) {
             out.extend_from_slice(&e.raw);
             n += 1;
+            f.manifest.clear_new(e.file_id, e.entry_id);
         }
-    }
-    for (fid, eid, _) in sent {
-        f.manifest.clear_new(fid, eid);
     }
     (out, n)
 }
@@ -1273,10 +1277,14 @@ impl Inner {
             match self.post(parts, &cfg.token) {
                 Ok(()) => {
                     for (gi, fi) in done_wdb {
-                        let _ = wdbs[gi].1[fi].manifest.save();
+                        if let Err(e) = wdbs[gi].1[fi].manifest.save() {
+                            c.warn(format!("Couldn't save upload manifest for {}: {e}", short_path(&wdbs[gi].1[fi].path)));
+                        }
                     }
                     for (gi, fi) in done_dbc {
-                        let _ = dbcs[gi].1[fi].manifest.save();
+                        if let Err(e) = dbcs[gi].1[fi].manifest.save() {
+                            c.warn(format!("Couldn't save hotfix manifest for {}: {e}", short_path(&dbcs[gi].1[fi].path)));
+                        }
                     }
                     for p in done_lua {
                         if let Err(e) = set_uploaded(&p) {
@@ -2419,6 +2427,72 @@ mod tests {
         assert_eq!(describe_results(Some(&r(r#"{"results": {"wlProfileData": "stored", "wlX": 2}}"#))), " wlProfileData: stored. wlX: 2.");
         assert_eq!(describe_results(Some(&r(r#"{"message": "ok"}"#))), " ok");
         assert_eq!(describe_results(None), "");
+    }
+
+    #[test]
+    fn dbcache_dedupes_ties_and_clears_after_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mf_path = dir.path().join("DBCache_test.mf2");
+        let make_entries = || {
+            vec![
+                // Older push should lose to push 107411.
+                DbEntry { push_id: 100, file_id: 1, entry_id: 42, raw: b"old-payload".to_vec() },
+                // Duplicate entries at same highest push_id with different raw bytes: latest must win.
+                DbEntry { push_id: 107411, file_id: 1, entry_id: 42, raw: b"first-raw".to_vec() },
+                DbEntry { push_id: 107411, file_id: 1, entry_id: 42, raw: b"second-raw-newer".to_vec() },
+                // Lower push appearing later must still lose.
+                DbEntry { push_id: 200, file_id: 1, entry_id: 42, raw: b"stale-later".to_vec() },
+                // Ignored placeholder entry (exact header size, push_id -1, ignored file_id).
+                DbEntry { push_id: -1, file_id: 0xDF2F53CF, entry_id: 99, raw: vec![0u8; 32] },
+            ]
+        };
+
+        let load_manifest = |path: &Path| {
+            let mut entries = HashMap::new();
+            if let Ok(d) = fs::read(path) {
+                let mut p = 16;
+                while p + 24 <= d.len() {
+                    let fid = u32::from_le_bytes(d[p..p + 4].try_into().unwrap());
+                    let eid = u32::from_le_bytes(d[p + 4..p + 8].try_into().unwrap());
+                    let mut h = [0u8; 16];
+                    h.copy_from_slice(&d[p + 8..p + 24]);
+                    entries.insert((fid, eid), (h, 0));
+                    p += 24;
+                }
+            }
+            Manifest { path: path.to_path_buf(), entries }
+        };
+
+        // First scan: 1 winning entry, packs the latest raw bytes, saves manifest.
+        let selected = select_newest_db_entries(make_entries(), 32);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].raw, b"second-raw-newer");
+        let mut manifest = load_manifest(&mf_path);
+        for e in &selected {
+            manifest.update(e.file_id, e.entry_id, md5(&e.raw));
+        }
+        assert_eq!(manifest.new_count(), 1);
+        let mut db = DbCacheFile {
+            path: dir.path().join("DBCache.bin"),
+            locale: "deDE".into(),
+            header: vec![0u8; 44],
+            entries: selected,
+            header_size: 32,
+            manifest,
+        };
+        let (packed, n) = pack_dbcache(&mut db);
+        assert_eq!(n, 1);
+        assert_eq!(&packed[44..], b"second-raw-newer");
+        assert_eq!(db.manifest.new_count(), 0);
+        db.manifest.save().unwrap();
+
+        // Second scan after reopening saved manifest: must report 0 new (no re-upload loop).
+        let selected2 = select_newest_db_entries(make_entries(), 32);
+        let mut manifest2 = load_manifest(&mf_path);
+        for e in &selected2 {
+            manifest2.update(e.file_id, e.entry_id, md5(&e.raw));
+        }
+        assert_eq!(manifest2.new_count(), 0);
     }
 }
 

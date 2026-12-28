@@ -8,6 +8,7 @@
 - Missing addons and missing WoW folders now propagate to `Health::Attention` in Overview, sidebar, and tray across Wowhead, WowUtils, wowaudit, ForeverDB, ForeverWowCraft, and TradeSkillMaster.
 - Added per-flavor addon status chips so multi-version setups clearly show which WoW folder is missing an addon.
 - Wowhead: fixed the Looter column so it distinguishes **Not installed**, **No data yet**, **Up to date**, and pending files instead of showing `sent` when missing.
+- Wowhead: fixed Retail `DBCache.bin` hotfix re-upload loop when duplicate entries share the same highest `push_id` (keep only the latest record per `(file_id, entry_id)` and log manifest save failures).
 - wowaudit: also warns when loot history addons (RCLootCouncil_wowaudit or Gargul) are missing; TradeSkillMaster now checks for `TradeSkillMaster` and `TradeSkillMaster_AppHelper`.
 - ForeverDB & ForeverWowCraft: added direct **Install addon** actions, cached addon checks in the background worker, and filtered CLI `"Ctrl+C to stop"` lines out of the Activity log.
 
