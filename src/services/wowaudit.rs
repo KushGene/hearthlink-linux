@@ -1,11 +1,12 @@
-//! wowaudit: what the wowaudit desktop client 1.0.13 does.
+//! wowaudit: what the wowaudit desktop client 1.0.15 does.
 //!
 //! - **Wishlists**: with a team's API key it fetches the team's wishlists, bonus roll
-//!   targets and trinket priorities (`/v1/rclootcouncil/combined`) and writes them where the
-//!   RCLootCouncil_wowaudit module (`Data/db.lua`) and SimpleLootCouncil
-//!   (`SLC_WoWAuditSimData.lua`) read them. The site sends the values as Lua text already.
-//! - **Loot history**: RCLootCouncil's awards of the last three months go to the team
-//!   (`/v1/rclootcouncil`).
+//!   targets, trinket priorities and soft reserve info (`/v1/rclootcouncil/combined`) and
+//!   writes them where the RCLootCouncil_wowaudit module (`Data/db.lua`), SimpleLootCouncil
+//!   (`SLC_WoWAuditSimData.lua`) and Gargul_wowaudit (`Data/db.lua`) read them. The site
+//!   sends the values as Lua text already.
+//! - **Loot history**: RCLootCouncil's and Gargul's awards of the last three months go to
+//!   the team (`/v1/rclootcouncil`).
 //! - **Companion**: with the user signed in (or a team key), the WowauditCompanion addon's
 //!   SavedVariables go to `/v1/game_data`, and the addon learns whether this user is a
 //!   team admin (`Data/admin.lua`).
@@ -32,7 +33,7 @@ pub static META: Meta = Meta {
     icon: include_bytes!("../../assets/icons/wowaudit.png"),
     website: "https://wowaudit.com/desktop",
     upstream_app: "wowaudit desktop client",
-    ported_version: "1.0.13",
+    ported_version: "1.0.15",
     upstream_url: "https://wowaudit.com/desktop",
     runs_official: false,
 };
@@ -40,6 +41,16 @@ pub static META: Meta = Meta {
 const BASE: &str = "https://wowaudit.com";
 const RCLC_MODULE: &str = "RCLootCouncil_wowaudit";
 const SLC_ADDONS: [&str; 2] = ["SimpleLootCouncil", "EllesmereUISimpleLootCouncil"];
+const GARGUL_MODULE: &str = "Gargul_wowaudit";
+const GARGUL_TOCS: [&str; 7] = [
+    "Gargul",
+    "Gargul_Vanilla",
+    "Gargul_TBC",
+    "Gargul_Wrath",
+    "Gargul_Cata",
+    "Gargul_Mists",
+    "Gargul_Camelot",
+];
 const COMPANION: &str = "WowauditCompanion";
 const COMPANION_GLOBALS: [&str; 2] = ["WowauditDataSyncDB", "WowauditForeverSyncDB"];
 /// The client sends awards of the last three months only.
@@ -349,13 +360,13 @@ impl Inner {
 
     fn sync_wishlists(&self) -> Result<(), ApiError> {
         let teams = self.valid_teams();
-        let (rclc_dirs, slc_dirs) = self.loot_addon_dirs();
+        let (rclc_dirs, slc_dirs, gargul_dirs) = self.loot_addon_dirs();
         if teams.is_empty() {
             return Ok(());
         }
-        if rclc_dirs.is_empty() && slc_dirs.is_empty() {
+        if rclc_dirs.is_empty() && slc_dirs.is_empty() && gargul_dirs.is_empty() {
             self.st.lock().unwrap().wishlist_status =
-                "No supported loot addon (RCLootCouncil_wowaudit or SimpleLootCouncil) is installed".into();
+                "No supported loot addon (RCLootCouncil_wowaudit, SimpleLootCouncil or Gargul) is installed".into();
             return Ok(());
         }
         let keys: Vec<&str> = teams.iter().map(|t| t.api_key.as_str()).collect();
@@ -371,26 +382,16 @@ impl Inner {
             self.st.lock().unwrap().wishlist_status = "No valid API keys available".into();
             return Ok(());
         }
-        let fields = [
-            ("wowauditTimestamp", "updated_timestamp"),
-            ("teamID", "team_id"),
-            ("difficulties", "difficulties"),
-            ("wishlistData", "wishlist_data"),
-            ("bonusRollTargets", "bonus_roll_targets"),
-            ("trinketPriorities", "trinket_priorities"),
-        ];
-        let pairs: Vec<(&str, String)> = fields.iter().map(|(name, key)| (*name, lua_text(&v[*key]))).collect();
-        let db: String = pairs.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
-        let slc = format!(
-            "SLC_WoWAuditSimData = {{\n{}}}\n",
-            pairs.iter().map(|(k, v)| format!("    {k} = {v},\n")).collect::<String>()
-        );
+        let (db, slc, gargul) = format_wishlists(&v);
         let mut wrote = 0;
         for dir in &rclc_dirs {
             wrote += write_if_changed(&dir.join("Data").join("db.lua"), &db).map_err(|e| ApiError::Other(e.into()))? as usize;
         }
         for dir in &slc_dirs {
             wrote += write_if_changed(&dir.join("SLC_WoWAuditSimData.lua"), &slc).map_err(|e| ApiError::Other(e.into()))? as usize;
+        }
+        for dir in &gargul_dirs {
+            wrote += write_if_changed(&dir.join("Data").join("db.lua"), &gargul).map_err(|e| ApiError::Other(e.into()))? as usize;
         }
         let updated = v["updated_timestamp"].to_string();
         let mut c = self.cfg.lock().unwrap();
@@ -410,19 +411,23 @@ impl Inner {
         Ok(())
     }
 
-    /// Folders of RCLootCouncil_wowaudit and of SimpleLootCouncil (either build) in every
-    /// game folder.
-    fn loot_addon_dirs(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    /// Folders of RCLootCouncil_wowaudit, SimpleLootCouncil (either build), and
+    /// Gargul_wowaudit in every game folder.
+    fn loot_addon_dirs(&self) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
         let mut rclc = Vec::new();
         let mut slc = Vec::new();
+        let mut gargul = Vec::new();
         for f in self.env.flavors() {
             let a = f.addons_dir();
             if a.join(RCLC_MODULE).is_dir() {
                 rclc.push(a.join(RCLC_MODULE));
             }
             slc.extend(SLC_ADDONS.iter().map(|n| a.join(n)).filter(|p| p.is_dir()));
+            if a.join(GARGUL_MODULE).is_dir() {
+                gargul.push(a.join(GARGUL_MODULE));
+            }
         }
-        (rclc, slc)
+        (rclc, slc, gargul)
     }
 
     // ---- loot history -----------------------------------------------------------------
@@ -437,26 +442,66 @@ impl Inner {
         let mut changed = force;
         // Recorded only once everything was sent, so a failed upload is tried again.
         let mut seen = BTreeMap::new();
+        let now = core::now_unix();
         for f in self.env.flavors() {
-            if !f.addons_dir().join(RCLC_MODULE).is_dir() {
+            let addons = f.addons_dir();
+            let has_rclc = addons.join(RCLC_MODULE).is_dir();
+            let has_gargul_addon = has_gargul(&addons);
+            if !has_rclc && !has_gargul_addon {
                 continue;
             }
             for (_, sv) in f.accounts() {
-                let file = sv.join("RCLootCouncil.lua");
-                let t = mtime(&file);
-                if t == 0 {
-                    continue;
-                }
-                changed |= self.st.lock().unwrap().seen_loot.get(&file) != Some(&t);
-                seen.insert(file.clone(), t);
-                match std::fs::read(&file).map_err(anyhow::Error::from).and_then(|b| loot_entries(&b, core::now_unix())) {
-                    Ok(list) => {
-                        for e in list {
-                            let id = e["rclootcouncil_id"].as_str().unwrap_or_default().to_string();
-                            entries.entry(id).or_insert(e);
+                if has_rclc {
+                    let file = sv.join("RCLootCouncil.lua");
+                    let t = mtime(&file);
+                    if t != 0 {
+                        changed |= self.st.lock().unwrap().seen_loot.get(&file) != Some(&t);
+                        seen.insert(file.clone(), t);
+                        match std::fs::read(&file).map_err(anyhow::Error::from).and_then(|b| loot_entries(&b, now)) {
+                            Ok(list) => {
+                                for e in list {
+                                    let id = e["rclootcouncil_id"].as_str().unwrap_or_default().to_string();
+                                    entries.entry(id).or_insert(e);
+                                }
+                            }
+                            Err(e) => self.common.warn(format!("Couldn't read {}: {e}", file.display())),
                         }
                     }
-                    Err(e) => self.common.warn(format!("Couldn't read {}: {e}", file.display())),
+                }
+                if has_gargul_addon {
+                    let file = sv.join("Gargul.lua");
+                    let t = mtime(&file);
+                    if t != 0 {
+                        changed |= self.st.lock().unwrap().seen_loot.get(&file) != Some(&t);
+                        seen.insert(file.clone(), t);
+                        let extra_file = sv.join("Gargul_wowaudit.lua");
+                        let extra_t = mtime(&extra_file);
+                        let extra = if extra_t != 0 {
+                            changed |= self.st.lock().unwrap().seen_loot.get(&extra_file) != Some(&extra_t);
+                            seen.insert(extra_file.clone(), extra_t);
+                            match std::fs::read(&extra_file) {
+                                Ok(b) => Some(b),
+                                Err(e) => {
+                                    self.common.warn(format!("Couldn't read {}: {e}", extra_file.display()));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        match std::fs::read(&file)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|b| gargul_loot_entries(&b, extra.as_deref(), now))
+                        {
+                            Ok(list) => {
+                                for e in list {
+                                    let id = e["rclootcouncil_id"].as_str().unwrap_or_default().to_string();
+                                    entries.entry(id).or_insert(e);
+                                }
+                            }
+                            Err(e) => self.common.warn(format!("Couldn't read {}: {e}", file.display())),
+                        }
+                    }
                 }
             }
         }
@@ -496,7 +541,7 @@ impl Inner {
         }
         self.st.lock().unwrap().seen_loot = seen;
         if sent_total > 0 {
-            self.common.good(format!("Sent {sent_total} RCLootCouncil award(s) to wowaudit."));
+            self.common.good(format!("Sent {sent_total} loot award(s) to wowaudit."));
         }
         self.st.lock().unwrap().loot_status = format!(
             "{} award(s) from the last 3 months, {}",
@@ -776,15 +821,16 @@ impl Service for WowAudit {
         };
         let flavors = i.env.flavors();
         let has = |name: &str| flavors.iter().any(|f| f.addons_dir().join(name).is_dir());
+        let any_gargul = flavors.iter().any(|f| has_gargul(&f.addons_dir()));
 
         crate::ui::section(ui, "Sync", |ui| {
             let mut c = cfg.clone();
-            ui.checkbox(&mut c.wishlists, "Wishlists into RCLootCouncil or SimpleLootCouncil");
+            ui.checkbox(&mut c.wishlists, "Wishlists into RCLootCouncil, SimpleLootCouncil or Gargul");
             if c.wishlists {
                 ui.indent("wa-wish", |ui| {
-                    if !has(RCLC_MODULE) && !SLC_ADDONS.iter().any(|a| has(a)) {
+                    if !has(RCLC_MODULE) && !SLC_ADDONS.iter().any(|a| has(a)) && !has(GARGUL_MODULE) {
                         ui.horizontal_wrapped(|ui| {
-                            ui.weak("Needs the RCLootCouncil - wowaudit module or SimpleLootCouncil.");
+                            ui.weak("Needs the RCLootCouncil - wowaudit module, SimpleLootCouncil or Gargul_wowaudit.");
                             addon_links(ui, "https://www.curseforge.com/wow/addons/rclootcouncil-wowaudit");
                         });
                     } else if !wishlist_status.is_empty() {
@@ -792,10 +838,11 @@ impl Service for WowAudit {
                     }
                 });
             }
-            ui.checkbox(&mut c.loot_history, "Loot history from RCLootCouncil (last 3 months)");
+            ui.checkbox(&mut c.loot_history, "Loot history from RCLootCouncil or Gargul (last 3 months)");
             if c.loot_history && !loot_status.is_empty() {
                 ui.indent("wa-loot", |ui| ui.weak(&loot_status));
             }
+            let _ = any_gargul;
             ui.checkbox(&mut c.companion, "WowauditCompanion data");
             if c.companion {
                 ui.indent("wa-comp", |ui| {
@@ -874,12 +921,184 @@ fn lua_literal(v: &Value) -> String {
     }
 }
 
+fn has_gargul(addons_dir: &Path) -> bool {
+    addons_dir.join(GARGUL_MODULE).is_dir()
+        || GARGUL_TOCS.iter().any(|toc| addons_dir.join("Gargul").join(format!("{toc}.toc")).is_file())
+}
+
+fn format_wishlists(v: &Value) -> (String, String, String) {
+    let fields = [
+        ("wowauditTimestamp", "updated_timestamp"),
+        ("teamID", "team_id"),
+        ("difficulties", "difficulties"),
+        ("wishlistData", "wishlist_data"),
+        ("bonusRollTargets", "bonus_roll_targets"),
+        ("trinketPriorities", "trinket_priorities"),
+        ("softReserveInfo", "soft_reserve_info"),
+    ];
+    let pairs: Vec<(&str, String)> = fields.iter().map(|(name, key)| (*name, lua_text(&v[*key]))).collect();
+    let db: String = pairs.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+    let body: String = pairs.iter().map(|(k, v)| format!("    {k} = {v},\n")).collect();
+    let slc = format!("SLC_WoWAuditSimData = {{\n{body}}}\n");
+    let gargul = format!("GargulWowauditData = {{\n{body}}}\n");
+    (db, slc, gargul)
+}
+
 fn lua_str(t: &Table, k: &str) -> Option<String> {
     match t.get(k) {
         Some(Lua::Str(s)) => Some(s.clone()),
         Some(Lua::Num(n)) => Some(if n.fract() == 0.0 { (*n as i64).to_string() } else { n.to_string() }),
         _ => None,
     }
+}
+
+fn lua_bool(t: &Table, k: &str) -> Option<bool> {
+    match t.get(k) {
+        Some(Lua::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn lua_int(t: &Table, k: &str) -> Option<i64> {
+    match t.get(k) {
+        Some(Lua::Num(n)) => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn gargul_response(e: &Table) -> String {
+    if lua_bool(e, "SR") == Some(true) {
+        return "Soft Reserve".into();
+    }
+    if let Some(rt) = lua_str(e, "winningRollType") {
+        return match rt.to_lowercase().as_str() {
+            "ms" => "Mainspec".into(),
+            "os" => "Offspec".into(),
+            "br" => "Boosted Roll".into(),
+            _ => rt,
+        };
+    }
+    if lua_bool(e, "OS") == Some(true) {
+        return "Offspec".into();
+    }
+    "Awarded".into()
+}
+
+fn gargul_color(response: &str) -> [u8; 4] {
+    match response {
+        "Soft Reserve" => [163, 53, 238, 255],
+        "Boosted Roll" => [0, 112, 221, 255],
+        "Mainspec" => [51, 204, 51, 255],
+        "Offspec" => [255, 204, 0, 255],
+        "Awarded" => [153, 153, 153, 255],
+        _ => [255, 255, 255, 255],
+    }
+}
+
+fn gargul_note(e: &Table) -> Value {
+    let mut parts = Vec::new();
+    if lua_bool(e, "PL") == Some(true) {
+        parts.push("Prio");
+    }
+    if lua_bool(e, "WL") == Some(true) {
+        parts.push("Wish");
+    }
+    if parts.is_empty() {
+        Value::Null
+    } else {
+        Value::String(parts.join(", "))
+    }
+}
+
+fn gargul_rolls_same_count(e: &Table) -> Option<i64> {
+    let rt = lua_str(e, "winningRollType")?;
+    let Some(Lua::Table(rolls)) = e.get("Rolls") else { return None };
+    let items = rolls.positional.iter().chain(rolls.keyed.iter().filter(|(k, _)| matches!(k, Lua::Num(_))).map(|(_, v)| v));
+    let mut players = std::collections::HashSet::new();
+    for item in items {
+        let Lua::Table(r) = item else { continue };
+        if lua_str(r, "classification").as_deref() == Some(rt.as_str()) {
+            if let Some(p) = lua_str(r, "player") {
+                players.insert(p);
+            }
+        }
+    }
+    (!players.is_empty()).then_some(players.len() as i64)
+}
+
+/// The awards of a `Gargul.lua` (plus optional `Gargul_wowaudit.lua`) as the client sends
+/// them to `/v1/rclootcouncil`.
+fn gargul_loot_entries(src: &[u8], extra_src: Option<&[u8]>, now: i64) -> anyhow::Result<Vec<Value>> {
+    let Some(Lua::Table(db)) = lua::read_global(src, "GargulDB").map_err(|e| anyhow::anyhow!("{e}"))? else {
+        return Ok(Vec::new());
+    };
+    let Some(Lua::Table(history)) = db.get("AwardHistory") else { return Ok(Vec::new()) };
+
+    let extra_db = match extra_src {
+        Some(bytes) => lua::read_global(bytes, "GargulWowauditDB").ok().flatten(),
+        None => None,
+    };
+    let mut by_guid: BTreeMap<String, &Table> = BTreeMap::new();
+    let mut by_checksum: BTreeMap<String, &Table> = BTreeMap::new();
+    if let Some(Lua::Table(edb)) = &extra_db {
+        if let Some(Lua::Table(awards)) = edb.get("awards") {
+            let items = awards.positional.iter().chain(awards.keyed.iter().filter(|(k, _)| matches!(k, Lua::Num(_))).map(|(_, v)| v));
+            for item in items {
+                let Lua::Table(t) = item else { continue };
+                if let Some(g) = lua_str(t, "itemGUID") {
+                    by_guid.insert(g, t);
+                }
+                if let Some(cs) = lua_str(t, "checksum") {
+                    by_checksum.insert(cs, t);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let items = history.positional.iter().chain(history.keyed.iter().filter(|(k, _)| matches!(k, Lua::Num(_))).map(|(_, v)| v));
+    for item in items {
+        let Lua::Table(e) = item else { continue };
+        if lua_bool(e, "isBonusLoot") == Some(true) {
+            continue;
+        }
+        let (Some(id), Some(recipient), Some(game_string)) = (lua_str(e, "checksum"), lua_str(e, "awardedTo"), lua_str(e, "itemLink")) else {
+            continue;
+        };
+        let Some(ts) = lua_int(e, "timestamp") else { continue };
+        if now - ts > LOOT_MAX_AGE {
+            continue;
+        }
+        let Some(at) = chrono::DateTime::from_timestamp(ts, 0) else { continue };
+        let extra = lua_str(e, "itemGUID")
+            .and_then(|g| by_guid.get(&g).copied())
+            .or_else(|| by_checksum.get(&id).copied());
+        let response = gargul_response(e);
+        let color = gargul_color(&response);
+        let difficulty_id = extra.and_then(|x| lua_int(x, "difficultyID")).map_or(Value::Null, |n| json!(n));
+        let same_response_amount = extra
+            .and_then(|x| lua_int(x, "sameResponseAmount"))
+            .or_else(|| gargul_rolls_same_count(e))
+            .map_or(Value::Null, |n| json!(n));
+        let opt_extra = |k: &str| extra.and_then(|x| lua_str(x, k)).map_or(Value::Null, Value::String);
+        let mut entry = Map::new();
+        entry.insert("rclootcouncil_id".into(), json!(id));
+        entry.insert("source".into(), json!("gargul"));
+        entry.insert("recipient".into(), json!(recipient));
+        entry.insert("master_looter".into(), lua_str(e, "awardedBy").map_or(Value::Null, Value::String));
+        entry.insert("difficulty_id".into(), difficulty_id);
+        entry.insert("response".into(), json!(response));
+        entry.insert("response_color".into(), json!(color));
+        entry.insert("awarded_at".into(), json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
+        entry.insert("game_string".into(), json!(game_string));
+        entry.insert("note".into(), gargul_note(e));
+        entry.insert("old_item_1_game_string".into(), opt_extra("gear1"));
+        entry.insert("old_item_2_game_string".into(), opt_extra("gear2"));
+        entry.insert("same_response_amount".into(), same_response_amount);
+        entry.insert("wishes_when_awarded".into(), extra.and_then(|x| x.get("wishes")).map_or(Value::Null, lua::to_json));
+        out.push(Value::Object(entry));
+    }
+    Ok(out)
 }
 
 /// When RCLootCouncil recorded the award (its `date` and `time` are local time).
@@ -975,6 +1194,70 @@ mod tests {
         assert_eq!(e["wishes_when_awarded"]["percentage"], 3.5);
         assert_eq!(e["old_item_1_game_string"], Value::Null);
         assert!(e["awarded_at"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn wishlist_lua_formats() {
+        let v = json!({
+            "updated_timestamp": 123,
+            "team_id": 45,
+            "difficulties": "{[1]=16}",
+            "wishlist_data": "{}",
+            "bonus_roll_targets": "{}",
+            "trinket_priorities": "{}",
+            "soft_reserve_info": "{[\"x\"]=1}",
+        });
+        let (db, slc, gargul) = format_wishlists(&v);
+        assert!(db.contains("trinketPriorities = {}\nsoftReserveInfo = {[\"x\"]=1}\n"));
+        assert!(slc.starts_with("SLC_WoWAuditSimData = {\n") && slc.contains("    softReserveInfo = {[\"x\"]=1},\n"));
+        assert!(gargul.starts_with("GargulWowauditData = {\n") && gargul.contains("    softReserveInfo = {[\"x\"]=1},\n"));
+    }
+
+    #[test]
+    fn gargul_loot_entry_shape() {
+        let now = chrono::Utc::now().timestamp();
+        let src = format!(
+            r#"GargulDB = {{ ["AwardHistory"] = {{
+                {{ ["checksum"] = "cs-1", ["itemGUID"] = "Item-1", ["awardedTo"] = "Abe-Realm", ["awardedBy"] = "Ml-Realm",
+                   ["itemLink"] = "|Hitem:100::|h[A]|h|r", ["timestamp"] = {now}, ["SR"] = true, ["PL"] = true, ["WL"] = true }},
+                {{ ["checksum"] = "cs-2", ["awardedTo"] = "Bea-Realm", ["itemLink"] = "|Hitem:200::|h[B]|h|r",
+                   ["timestamp"] = {now}, ["winningRollType"] = "br",
+                   ["Rolls"] = {{
+                       {{ ["player"] = "Bea-Realm", ["classification"] = "br" }},
+                       {{ ["player"] = "Bea-Realm", ["classification"] = "br" }},
+                       {{ ["player"] = "Cy-Realm", ["classification"] = "br" }},
+                       {{ ["player"] = "Dan-Realm", ["classification"] = "ms" }},
+                   }} }},
+                {{ ["checksum"] = "cs-3", ["awardedTo"] = "Cy-Realm", ["itemLink"] = "|Hitem:300::|h[C]|h|r",
+                   ["timestamp"] = {now}, ["OS"] = true }},
+                {{ ["checksum"] = "cs-4", ["awardedTo"] = "Dan-Realm", ["itemLink"] = "|Hitem:400::|h[D]|h|r",
+                   ["timestamp"] = {now}, ["isBonusLoot"] = true }},
+                {{ ["checksum"] = "cs-5", ["awardedTo"] = "Eve-Realm", ["itemLink"] = "|Hitem:500::|h[E]|h|r",
+                   ["timestamp"] = 1000 }},
+            }} }}"#
+        );
+        let extra = r#"GargulWowauditDB = { ["awards"] = {
+            { ["itemGUID"] = "Item-1", ["difficultyID"] = 16, ["sameResponseAmount"] = 4,
+              ["gear1"] = "old1", ["gear2"] = "old2", ["wishes"] = { ["percentage"] = 5.0 } },
+        } }"#;
+        let list = gargul_loot_entries(src.as_bytes(), Some(extra.as_bytes()), now + 60).unwrap();
+        assert_eq!(list.len(), 3, "bonus loot and expired entries skipped");
+        assert_eq!(list[0]["source"], "gargul");
+        assert_eq!(list[0]["rclootcouncil_id"], "cs-1");
+        assert_eq!(list[0]["response"], "Soft Reserve");
+        assert_eq!(list[0]["response_color"], json!([163, 53, 238, 255]));
+        assert_eq!(list[0]["note"], "Prio, Wish");
+        assert_eq!(list[0]["difficulty_id"], 16);
+        assert_eq!(list[0]["same_response_amount"], 4);
+        assert_eq!(list[0]["old_item_1_game_string"], "old1");
+        assert_eq!(list[0]["old_item_2_game_string"], "old2");
+        assert_eq!(list[0]["wishes_when_awarded"]["percentage"], 5.0);
+        assert_eq!(list[1]["response"], "Boosted Roll");
+        assert_eq!(list[1]["response_color"], json!([0, 112, 221, 255]));
+        assert_eq!(list[1]["same_response_amount"], 2);
+        assert_eq!(list[1]["note"], Value::Null);
+        assert_eq!(list[2]["response"], "Offspec");
+        assert_eq!(list[2]["response_color"], json!([255, 204, 0, 255]));
     }
 
     #[test]

@@ -1,16 +1,18 @@
-//! WowUtils: what the WowUtils Bridge 1.1.0 does. It sends the character data the
+//! WowUtils: what the WowUtils Bridge 1.2.0 does. It sends the character data the
 //! `wowutils` addon collects (gear, vault, currencies, quests…) to wowutils.com, and
 //! brings each selected raid group's wishlists and droptimizers back into the game by
 //! writing the `wowutils_data` addon's `data.lua`.
 //!
 //! It checks in with the site (`/bridge/v1/heartbeat`) the way the Bridge does, which
-//! tells it which groups changed and when to come back, and, for groups whose admins allow
-//! it, sends RCLootCouncil's loot history (see [`loot_history`]).
+//! tells it which groups changed and when to come back, sends RCLootCouncil's loot history
+//! for retail groups whose admins allow it (see [`loot_history`]), and sends WoW Forever
+//! loot windows, awards and presence (see [`forever`]).
 //!
 //! Reverse engineered from the Bridge (NativeAOT build) and checked against files a real
 //! Bridge install wrote. The Bridge's config also has an (empty, unused) `connectors`
-//! section; 1.1.0 has no code behind it, so there's nothing to port.
+//! section; 1.2.0 has no code behind it, so there's nothing to port.
 
+mod forever;
 mod loot_history;
 mod rclc;
 
@@ -33,13 +35,14 @@ pub static META: Meta = Meta {
     icon: include_bytes!("../../../assets/icons/wowutils.png"),
     website: "https://wowutils.com/bridge",
     upstream_app: "WowUtils Bridge",
-    ported_version: "1.1.0",
+    ported_version: "1.2.0",
     upstream_url: "https://wowutils.com/bridge",
     runs_official: false,
 };
 
 const API_BASE: &str = "https://api.wowutils.com";
 const WEB_BASE: &str = "https://wowutils.com/viserio-cooldowns";
+const BRIDGE_GAMES_HEADER: &str = "retail,forever";
 const ADDON: &str = "wowutils";
 const DATA_ADDON: &str = "wowutils_data";
 /// The Bridge writes this into every data.lua; keeping it lets people switch between
@@ -67,6 +70,8 @@ struct Config {
     selected_groups: Vec<String>,
     /// Raid groups that get RCLootCouncil's loot history.
     loot_history_groups: Vec<String>,
+    /// Last known `game` ("retail" / "forever") for each group id.
+    group_games: BTreeMap<String, String>,
     /// Account folders (`<flavor>/<account>`) whose characters are not sent.
     disabled_accounts: Vec<String>,
     /// Per account: hash of the last character data the site accepted.
@@ -91,6 +96,12 @@ struct Group {
     changed: bool,
     #[serde(default)]
     role: String,
+    #[serde(default)]
+    game: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default, rename = "rulesetId")]
+    ruleset_id: Option<Value>,
 }
 
 /// One raid group's data as the site sent it (`/bridge/v1/groups/{id}/loot`).
@@ -123,6 +134,9 @@ struct State {
     said_nothing_new: bool,
     /// Loot history state per group, for the page.
     loot: BTreeMap<String, loot_history::GroupStatus>,
+    next_forever_sync: i64,
+    forever_loot_status: String,
+    forever_awards_status: String,
 }
 
 #[derive(Clone)]
@@ -223,7 +237,10 @@ impl Inner {
     /// Sends a request with the device token; maps the Bridge's special answers.
     fn call(&self, req: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, ApiError> {
         let token = self.token().ok_or(ApiError::SignedOut)?;
-        let resp = req.bearer_auth(token).send()?;
+        let resp = req
+            .bearer_auth(token)
+            .header("X-WowUtils-Bridge-Games", BRIDGE_GAMES_HEADER)
+            .send()?;
         match resp.status().as_u16() {
             401 => {
                 self.signed_out("You've been signed out. Sign in to link this device again.");
@@ -371,6 +388,12 @@ impl Inner {
         }
         // Groups the user left disappear from the selection.
         let cm = &mut *c;
+        for g in &groups {
+            if !g.game.is_empty() && cm.group_games.get(&g.id).map(String::as_str) != Some(g.game.as_str()) {
+                cm.group_games.insert(g.id.clone(), g.game.clone());
+                changed = true;
+            }
+        }
         for list in [&mut cm.selected_groups, &mut cm.loot_history_groups] {
             let before = list.len();
             list.retain(|id| groups.iter().any(|g| &g.id == id));
@@ -430,10 +453,14 @@ impl Inner {
             .collect();
         let group_versions: Map<String, Value> =
             selected.iter().filter_map(|id| group_version(id).map(|v| (id.clone(), Value::String(v)))).collect();
+        let running = core::wow::running_games();
+        let flavors = self.env.flavors();
+        let running_games = running_game_tags(&running, &flavors);
         let body = json!({
             "schemaVersion": 1,
             "appVersion": META.ported_version,
-            "wowRunning": core::wow::game_running(),
+            "wowRunning": !running.is_empty(),
+            "runningGames": running_games,
             "selectedGroupIds": selected,
             "groupVersions": group_versions,
             "accounts": accounts,
@@ -515,10 +542,11 @@ impl Inner {
     /// Fetches the selected groups and rewrites `data.lua` in every game folder that has
     /// the WowUtils addon.
     fn sync_groups(&self) -> Result<(), ApiError> {
-        let (selected, loot) = {
+        let (selected, loot, saved_games) = {
             let c = self.cfg.lock().unwrap();
-            (c.selected_groups.clone(), c.loot_history_groups.clone())
+            (c.selected_groups.clone(), c.loot_history_groups.clone(), c.group_games.clone())
         };
+        let live_groups = self.st.lock().unwrap().groups.clone().unwrap_or_default();
         let mut next = DEFAULT_POLL;
         // Loot history groups' data only provides their roster.
         for id in loot.iter().filter(|id| !selected.contains(id)) {
@@ -538,13 +566,14 @@ impl Inner {
             }
         }
         self.st.lock().unwrap().next_data_poll = core::now_unix() + next;
-        let payloads: Vec<String> = selected
-            .iter()
-            .filter_map(|id| std::fs::read(Self::group_cache_path(id)).ok())
-            .filter_map(|b| serde_json::from_slice::<GroupData>(&b).ok())
-            .map(|g| g.payload)
-            .filter(|p| serde_json::from_str::<Value>(p).is_ok())
-            .collect();
+        let payloads_for = |ids: &[&String]| -> Vec<String> {
+            ids.iter()
+                .filter_map(|id| std::fs::read(Self::group_cache_path(id)).ok())
+                .filter_map(|b| serde_json::from_slice::<GroupData>(&b).ok())
+                .map(|g| g.payload)
+                .filter(|p| serde_json::from_str::<Value>(p).is_ok())
+                .collect()
+        };
         let flavors: Vec<_> = self.env.flavors().into_iter().filter(|f| f.addons_dir().join(ADDON).is_dir()).collect();
         if flavors.is_empty() {
             if !selected.is_empty() {
@@ -553,6 +582,15 @@ impl Inner {
             return Ok(());
         }
         for f in flavors {
+            let is_forever = core::wow::is_forever(&f);
+            let Some(ids) = route_group_ids(&live_groups, &selected, &saved_games, is_forever) else {
+                self.common.info(format!(
+                    "{}: kept as it is until WowUtils says which of your teams play WoW Forever.",
+                    f.display_name()
+                ));
+                continue;
+            };
+            let payloads = payloads_for(&ids);
             match write_data_lua(&f.addons_dir().join(DATA_ADDON), &payloads) {
                 Ok(Some(rev)) => self.common.good(format!(
                     "{}: wrote raid data for {} group(s) into the game (rev {rev}). /reload in game to see it.",
@@ -739,6 +777,7 @@ impl Inner {
                 self.upload_characters(false)?;
             }
             self.sync_loot_history(false)?;
+            self.sync_forever(false)?;
             Ok(())
         };
         match run() {
@@ -821,7 +860,12 @@ impl Service for WowUtils {
         let i = self.inner.clone();
         std::thread::spawn(move || {
             i.common.exclusive(|| {
-                if let Err(e) = i.upload_characters(true).and_then(|_| i.sync_groups()).and_then(|_| i.sync_loot_history(true)) {
+                if let Err(e) = i
+                    .upload_characters(true)
+                    .and_then(|_| i.sync_groups())
+                    .and_then(|_| i.sync_loot_history(true))
+                    .and_then(|_| i.sync_forever(true))
+                {
                     i.common.error(format!("Couldn't sync: {e}"));
                 }
             });
@@ -893,7 +937,12 @@ impl Service for WowUtils {
                     let mut c = cfg.clone();
                     for group in &g {
                         let mut on = c.selected_groups.contains(&group.id);
-                        let name = if group.name.is_empty() { group.id.clone() } else { group.name.clone() };
+                        let base_name = if group.name.is_empty() { group.id.clone() } else { group.name.clone() };
+                        let name = if group.game == "forever" {
+                            format!("{base_name} (WoW Forever)")
+                        } else {
+                            base_name
+                        };
                         if ui.checkbox(&mut on, name).changed() {
                             if on {
                                 c.selected_groups.push(group.id.clone());
@@ -970,7 +1019,10 @@ impl Service for WowUtils {
                 let st = i.st.lock().unwrap();
                 (st.groups.clone().unwrap_or_default(), st.loot.clone())
             };
-            let open: Vec<&Group> = groups.iter().filter(|g| g.can_import_loot_history).collect();
+            let open: Vec<&Group> = groups
+                .iter()
+                .filter(|g| g.can_import_loot_history && g.game != "forever")
+                .collect();
             if open.is_empty() {
                 crate::ui::hint(ui, "None of your groups takes loot history yet. A group admin turns it on at wowutils.com.");
                 return;
@@ -1007,10 +1059,80 @@ impl Service for WowUtils {
                 i.common.wake();
             }
         });
+
+        if flavors.iter().any(core::wow::is_forever) {
+            let (loot_status, awards_status) = {
+                let st = i.st.lock().unwrap();
+                (st.forever_loot_status.clone(), st.forever_awards_status.clone())
+            };
+            crate::ui::section(ui, "WoW Forever", |ui| {
+                ui.label(format!(
+                    "Loot windows: {}",
+                    if loot_status.is_empty() { "Waiting for first sync" } else { &loot_status }
+                ));
+                ui.label(format!(
+                    "Loot awards: {}",
+                    if awards_status.is_empty() { "Waiting for first sync" } else { &awards_status }
+                ));
+            });
+        }
     }
 }
 
 // ---- helpers -----------------------------------------------------------------------------
+
+fn running_game_tags(running: &[core::wow::RunningGame], flavors: &[core::wow::Flavor]) -> Vec<&'static str> {
+    let mut retail = false;
+    let mut forever = false;
+    for r in running {
+        let is_forever = match r.folder.as_deref() {
+            Some(folder) => {
+                folder.to_ascii_lowercase().contains("forever")
+                    || flavors
+                        .iter()
+                        .find(|f| f.folder.eq_ignore_ascii_case(folder))
+                        .is_some_and(core::wow::is_forever)
+            }
+            None => false,
+        };
+        if is_forever {
+            forever = true;
+        } else {
+            retail = true;
+        }
+    }
+    let mut out = Vec::new();
+    if retail {
+        out.push("retail");
+    }
+    if forever {
+        out.push("forever");
+    }
+    out
+}
+
+fn route_group_ids<'a>(
+    groups: &'a [Group],
+    selected: &'a [String],
+    saved_games: &BTreeMap<String, String>,
+    is_forever: bool,
+) -> Option<Vec<&'a String>> {
+    let game_of = |id: &str| -> Option<&str> {
+        groups
+            .iter()
+            .find(|g| g.id == id && !g.game.is_empty())
+            .map(|g| g.game.as_str())
+            .or_else(|| saved_games.get(id).map(String::as_str).filter(|s| !s.is_empty()))
+    };
+    if is_forever {
+        if selected.iter().all(|id| game_of(id).is_none()) {
+            return None;
+        }
+        Some(selected.iter().filter(|id| game_of(id) == Some("forever")).collect())
+    } else {
+        Some(selected.iter().filter(|id| game_of(id) != Some("forever")).collect())
+    }
+}
 
 /// `selectedGroupIds` and `lootHistoryGroupIds` from a WowUtils Bridge running in a Wine prefix.
 fn bridge_selected_groups() -> (Vec<String>, Vec<String>) {
@@ -1318,6 +1440,54 @@ fn write_data_lua(dir: &Path, payloads: &[String]) -> anyhow::Result<Option<i64>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_games_tags() {
+        let f_retail = core::wow::Flavor { folder: "_retail_".into(), path: PathBuf::from("/nowhere/_retail_") };
+        let f_forever = core::wow::Flavor { folder: "_forever_".into(), path: PathBuf::from("/nowhere/_forever_") };
+        let flavors = [f_retail, f_forever];
+        assert_eq!(running_game_tags(&[], &flavors), Vec::<&str>::new());
+        assert_eq!(
+            running_game_tags(&[core::wow::RunningGame { folder: Some("_retail_".into()) }], &flavors),
+            vec!["retail"]
+        );
+        assert_eq!(
+            running_game_tags(&[core::wow::RunningGame { folder: Some("_forever_".into()) }], &flavors),
+            vec!["forever"]
+        );
+        assert_eq!(
+            running_game_tags(
+                &[
+                    core::wow::RunningGame { folder: Some("_forever_".into()) },
+                    core::wow::RunningGame { folder: Some("_retail_".into()) },
+                ],
+                &flavors
+            ),
+            vec!["retail", "forever"]
+        );
+    }
+
+    #[test]
+    fn group_routing_by_game() {
+        let selected = vec!["g1".to_string(), "g2".to_string()];
+        let empty_saved = BTreeMap::new();
+        // When no game is known yet, Forever leaves existing data.lua untouched.
+        assert_eq!(route_group_ids(&[], &selected, &empty_saved, true), None);
+        assert_eq!(route_group_ids(&[], &selected, &empty_saved, false), Some(vec![&selected[0], &selected[1]]));
+
+        let groups = vec![
+            Group { id: "g1".into(), game: "retail".into(), ..Default::default() },
+            Group { id: "g2".into(), game: "forever".into(), ..Default::default() },
+        ];
+        assert_eq!(route_group_ids(&groups, &selected, &empty_saved, false), Some(vec![&selected[0]]));
+        assert_eq!(route_group_ids(&groups, &selected, &empty_saved, true), Some(vec![&selected[1]]));
+
+        // Falls back to saved group games when live list isn't loaded yet.
+        let mut saved = BTreeMap::new();
+        saved.insert("g2".into(), "forever".into());
+        assert_eq!(route_group_ids(&[], &selected, &saved, true), Some(vec![&selected[1]]));
+        assert_eq!(route_group_ids(&[], &selected, &saved, false), Some(vec![&selected[0]]));
+    }
 
     #[test]
     fn lua_like_the_bridge() {

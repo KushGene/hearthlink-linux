@@ -1,4 +1,4 @@
-//! Wowhead: does what the Windows "Wowhead Client" 2.0.9801.37696 does.
+//! Wowhead: does what the Windows "Wowhead Client" 2.0.9852.9516 does.
 //!
 //! - logs in with a code the user approves on wowhead.com,
 //! - uploads the game's WDB caches, the hotfix cache (DBCache.bin) and the
@@ -26,7 +26,7 @@ pub static META: Meta = Meta {
     icon: include_bytes!("../../assets/icons/wowhead.png"),
     website: "https://www.wowhead.com/client",
     upstream_app: "Wowhead Client",
-    ported_version: "2.0.9801.37696",
+    ported_version: "2.0.9852.9516",
     upstream_url: "https://www.wowhead.com/client",
     runs_official: false,
 };
@@ -77,8 +77,8 @@ const BRANCHES: [Branch; 22] = [
     Branch { id: 17, short: "MISTS_PTR", upload: "MISTS", display: "Mists PTR" },
     Branch { id: 18, short: "MISTS_BETA", upload: "MISTS", display: "Mists Beta" },
     Branch { id: 19, short: "CLASSICPLUS", upload: "CLASSICPLUS", display: "Forever" },
-    Branch { id: 20, short: "CLASSICPLUS_PTR", upload: "CLASSICPLUS", display: "Forever PTR" },
-    Branch { id: 21, short: "CLASSICPLUS_BETA", upload: "CLASSICPLUS", display: "Forever Beta" },
+    Branch { id: 20, short: "CLASSICPLUS_PTR", upload: "CLASSICPLUSPTR", display: "Forever PTR" },
+    Branch { id: 21, short: "CLASSICPLUS_BETA", upload: "CLASSICPLUSPTR", display: "Forever Beta" },
 ];
 
 /// The family a branch's addon files come from when the update has no file of its own
@@ -1947,9 +1947,9 @@ mod tests {
         for (i, b) in BRANCHES.iter().enumerate() {
             assert_eq!(b.id as usize, i);
         }
-        for id in SYNC_BRANCHES {
-            assert_eq!(BRANCHES[id as usize].upload, "CLASSICPLUS");
-        }
+        assert_eq!(BRANCHES[19].upload, "CLASSICPLUS");
+        assert_eq!(BRANCHES[20].upload, "CLASSICPLUSPTR");
+        assert_eq!(BRANCHES[21].upload, "CLASSICPLUSPTR");
     }
 
     const LOOTER: &str = concat!(

@@ -1,4 +1,4 @@
-//! Sending RCLootCouncil's loot history to raid groups the way the WowUtils Bridge 1.1.0
+//! Sending RCLootCouncil's loot history to raid groups the way the WowUtils Bridge 1.2.0
 //! does it, for groups whose admins turned on importing:
 //!
 //! 1. Awards that left RCLootCouncil are reported (`/loot-history/removals`) so the
@@ -303,7 +303,7 @@ impl Inner {
             let Some(groups) = &st.groups else { return Ok(()) };
             groups
                 .iter()
-                .filter(|g| g.can_import_loot_history && cfg.loot_history_groups.contains(&g.id))
+                .filter(|g| g.can_import_loot_history && g.game != "forever" && cfg.loot_history_groups.contains(&g.id))
                 .map(|g| (g.id.clone(), if g.name.is_empty() { g.id.clone() } else { g.name.clone() }))
                 .collect()
         };
