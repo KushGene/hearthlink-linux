@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0 (2026-12-28)
+
+- Removed the Goblinwise service (the Goblinwise server is no longer operated).
+- Wowhead: updated to follow Wowhead Client 2.0.9852.9516 (upload branch tag for WoW Forever PTR/Beta changed from `CLASSICPLUS` to `CLASSICPLUSPTR`).
+- wowaudit: updated to follow desktop client 1.0.15 (added `softReserveInfo` to wishlist exports, Gargul wishlist writing into `Gargul_wowaudit/Data/db.lua`, and Gargul loot history uploads).
+- WowUtils: updated to follow WowUtils Bridge 1.2.0 (added `X-WowUtils-Bridge-Games` header and `runningGames` heartbeat field, per-game `data.lua` routing, exclusion of WoW Forever groups from RCLootCouncil loot history, and WoW Forever loot window, award, and presence sync).
+
 ## 1.5.0 (2026-11-11)
 
 ### Goblinwise (new)
