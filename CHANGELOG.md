@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.6.1 (2026-12-28)
+
+### Missing addons & status clarity
+
+- Added a unified callout banner (`ui::callout`) for missing addons, missing WoW folders, errors (with a **Retry** button), and pending in-game reloads (with **Got it**).
+- Missing addons and missing WoW folders now propagate to `Health::Attention` in Overview, sidebar, and tray across Wowhead, WowUtils, wowaudit, ForeverDB, ForeverWowCraft, and TradeSkillMaster.
+- Added per-flavor addon status chips so multi-version setups clearly show which WoW folder is missing an addon.
+- Wowhead: fixed the Looter column so it distinguishes **Not installed**, **No data yet**, **Up to date**, and pending files instead of showing `sent` when missing.
+- wowaudit: also warns when loot history addons (RCLootCouncil_wowaudit or Gargul) are missing; TradeSkillMaster now checks for `TradeSkillMaster` and `TradeSkillMaster_AppHelper`.
+- ForeverDB & ForeverWowCraft: added direct **Install addon** actions, cached addon checks in the background worker, and filtered CLI `"Ctrl+C to stop"` lines out of the Activity log.
+
+### Usability & settings
+
+- Added a native **Browse…** folder picker (XDG Desktop Portal with `zenity`/`kdialog` fallback) in Settings, without extra dependencies.
+- Folder path errors now show below the field instead of overwriting the text input; **Use this folder** is primary only when changed; detected active installs show an **Active** badge.
+- Added **Enter** submission for the WoW folder field and wowaudit Team API key.
+- Moved the first-run welcome banner and **Done, go to the overview** action to the top of Settings.
+- Added **Sync all** on Overview, separated active and turned-off services, made full cards clickable, and switched enabled cards in `Attention`/`Error` state to contextual setup actions.
+- Added two-step inline confirmation buttons for destructive actions (`Log out`, `Unlink`, team `Remove`, TSM `Remove the app`).
+- Added an **Issues** filter (warnings & errors) to the Activity log, **Settings…** to the tray menu, clickable `~/`-shortened paths, and unified **Log in / Log out** terminology.
+
+### Visual refinements
+
+- Redesigned Settings → Services rows to two-line left-aligned layout with hairline dividers and right-aligned toggles.
+- Converted Wowhead and WowUtils tables to full-width zebra-striped rows with right-aligned monospace numbers (and hid headers when empty).
+- Decoupled toggle switch color (amber accent) from status green, capped content width to 920 px on wide monitors, and increased spacing above action buttons.
+
 ## 1.6.0 (2026-12-28)
 
 - Removed the Goblinwise service (the Goblinwise server is no longer operated).
