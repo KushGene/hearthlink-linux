@@ -76,6 +76,7 @@
         <p>Unified missing-addon and error callouts with per-flavor status chips, direct install/settings/retry actions, persistent in-game reload hints, and Health::Attention propagation across all services.</p>
         <p>UX and visual improvements: native folder picker in Settings, cleaner folder validation and Enter submission, Sync all and full-card clicks on Overview, inline confirmations, Activity log issues filter, Settings entry in tray menu, full-width tables, amber toggles, and two-line Settings service rows.</p>
         <p>Added English and German localization (auto-detected or selectable in Settings), an in-app "What's new" page with an unread badge, automated GitHub release notes with compare diff links, and a fix for Retail hotfixes re-uploading in Wowhead.</p>
+        <p>Lower startup and idle CPU usage through fast PE version reading, cached zero-copy Wowhead cache scanning, shared process detection, change-detected tray updates, throttled spinners, and paused repaints while hidden.</p>
       </description>
     </release>
     <release version="1.6.0" date="2026-12-28">

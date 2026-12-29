@@ -211,7 +211,22 @@ pub fn runs_in(running: &[RunningGame], flavor: &Flavor) -> bool {
 const WOW_EXES: [&str; 6] = ["wow.exe", "wowt.exe", "wowb.exe", "wowclassic.exe", "wowclassict.exe", "wowclassicb.exe"];
 
 /// The WoW clients running now, with the flavour folder each one runs from.
+/// Cached briefly so multiple workers and the UI share a single `/proc` scan.
 pub fn running_games() -> Vec<RunningGame> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Vec<RunningGame>)>> = Mutex::new(None);
+    if let Some((at, ref list)) = *CACHE.lock().unwrap() {
+        if at.elapsed() < Duration::from_secs(4) {
+            return list.clone();
+        }
+    }
+    let list = running_games_uncached();
+    *CACHE.lock().unwrap() = Some((Instant::now(), list.clone()));
+    list
+}
+
+fn running_games_uncached() -> Vec<RunningGame> {
     if super::install_kind() == super::Install::Flatpak {
         // The sandbox has its own /proc; ask the host.
         let out = super::host_command(std::path::Path::new("pgrep"), None)
@@ -305,6 +320,29 @@ mod tests {
         // "wow.exe" inside "mywow.exe" is not the game.
         assert_eq!(find_exe("c:\\mywow.exe", "wow.exe"), None);
     }
+
+    #[test]
+    fn reads_pe_rsrc_file_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("WowTest.exe");
+        let mut buf = vec![0u8; 0x400];
+        // DOS header: "MZ" and PE offset at 0x3C.
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE header at 0x80: "PE\0\0", 1 section, optional header size 0.
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&0u16.to_le_bytes());
+        // Section header at 0x98: ".rsrc", raw_size=0x100, raw_off=0x200.
+        buf[0x98..0x9D].copy_from_slice(b".rsrc");
+        buf[0x98 + 16..0x98 + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[0x98 + 20..0x98 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Resource payload at 0x200: UTF-16LE "FileVersion\0\012.1.7.71586\0".
+        let payload: Vec<u8> = concat!("FileVersion\0", "\0", "12.1.7.71586\0").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        buf[0x200..0x200 + payload.len()].copy_from_slice(&payload);
+        fs::write(&path, &buf).unwrap();
+        assert_eq!(read_pe_rsrc_version(&path).as_deref(), Some("12.1.7.71586"));
+    }
 }
 
 /// Maps a Windows path from a Wine prefix (e.g. `X:\Games\World of Warcraft`) to the Linux
@@ -346,15 +384,23 @@ pub fn resolve_case(path: &Path) -> Option<PathBuf> {
 }
 
 /// Reads the `FileVersion` string of a Windows executable (what .NET's FileVersionInfo
-/// reports, e.g. `12.1.5.70575`). Blizzard's fixed-size version block is packed
-/// differently, so the string table is used.
+/// reports, e.g. `12.1.5.70575`). Reads only the PE `.rsrc` section (~50–500 KB) instead of
+/// the whole ~80 MB executable, falling back to a full scan if needed.
 pub fn exe_file_version(path: &Path) -> Option<String> {
-    // Executables are ~80 MB; remember the answer until the file changes.
+    // Executables are ~80 MB; remember the answer until the file changes, and serialize
+    // misses so startup workers don't scan the same executable in parallel.
     use std::collections::HashMap;
     use std::sync::Mutex;
     static CACHE: Mutex<Option<HashMap<PathBuf, (u64, std::time::SystemTime, Option<String>)>>> = Mutex::new(None);
+    static READ_LOCK: Mutex<()> = Mutex::new(());
     let meta = fs::metadata(path).ok()?;
     let stamp = (meta.len(), meta.modified().ok()?);
+    if let Some((len, time, v)) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
+        if (*len, *time) == stamp {
+            return v.clone();
+        }
+    }
+    let _guard = READ_LOCK.lock().unwrap();
     if let Some((len, time, v)) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
         if (*len, *time) == stamp {
             return v.clone();
@@ -366,7 +412,53 @@ pub fn exe_file_version(path: &Path) -> Option<String> {
 }
 
 fn read_file_version(path: &Path) -> Option<String> {
-    let data = fs::read(path).ok()?;
+    read_pe_rsrc_version(path).or_else(|| fs::read(path).ok().and_then(|d| extract_file_version(&d)))
+}
+
+fn read_pe_rsrc_version(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(dos[60..64].try_into().ok()?) as u64;
+    f.seek(SeekFrom::Start(pe_off)).ok()?;
+    let mut pe = [0u8; 24];
+    f.read_exact(&mut pe).ok()?;
+    if &pe[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes(pe[6..8].try_into().ok()?) as usize;
+    if num_sections == 0 || num_sections > 128 {
+        return None;
+    }
+    let opt_size = u16::from_le_bytes(pe[20..22].try_into().ok()?) as u64;
+    f.seek(SeekFrom::Start(pe_off + 24 + opt_size)).ok()?;
+    let mut rsrc = None;
+    let mut sh = [0u8; 40];
+    for _ in 0..num_sections {
+        f.read_exact(&mut sh).ok()?;
+        let name_end = sh[0..8].iter().position(|&b| b == 0).unwrap_or(8);
+        if &sh[0..name_end] == b".rsrc" {
+            let raw_size = u32::from_le_bytes(sh[16..20].try_into().ok()?) as usize;
+            let raw_off = u32::from_le_bytes(sh[20..24].try_into().ok()?) as u64;
+            rsrc = Some((raw_off, raw_size));
+            break;
+        }
+    }
+    let (raw_off, raw_size) = rsrc?;
+    if raw_size == 0 || raw_size > 8 * 1024 * 1024 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(raw_off)).ok()?;
+    let mut buf = vec![0u8; raw_size];
+    f.read_exact(&mut buf).ok()?;
+    extract_file_version(&buf)
+}
+
+fn extract_file_version(data: &[u8]) -> Option<String> {
     let key: Vec<u8> = "FileVersion\0".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     let at = data.windows(key.len()).rposition(|w| w == key.as_slice())?;
     let mut p = at + key.len();

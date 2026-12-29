@@ -40,6 +40,7 @@ pub const RELEASES: &[Entry] = &[
             "Overview now includes a \"Sync all\" button, separates turned-off services, lets you click anywhere on a card, and asks before logging out or removing a team or TradeSkillMaster.",
             "Fixed a bug where Retail hotfixes in Wowhead stayed marked as new and re-uploaded every time you clicked \"Upload now\".",
             "The Activity log now has an \"Issues\" filter to show only warnings and errors.",
+            "Significantly lower CPU usage at startup and while idling in the tray.",
         ],
         items_de: &[
             "Fehlende Addons und WoW-Ordner werden jetzt in der Übersicht, Seitenleiste und im Tray-Icon klar markiert – mit direkten Buttons zum Installieren, für die Einstellungen oder CurseForge/Wago.",
@@ -49,6 +50,7 @@ pub const RELEASES: &[Entry] = &[
             "Die Übersicht bietet jetzt „Alle synchronisieren“, trennt ausgeschaltete Dienste, macht ganze Karten klickbar und fragt vor dem Abmelden oder Entfernen von Teams bzw. TradeSkillMaster noch einmal nach.",
             "Fehler behoben, durch den Retail-Hotfixes bei Wowhead als „neu“ hängen blieben und bei jedem Klick auf „Jetzt hochladen“ erneut gesendet wurden.",
             "Im Aktivitätsverlauf gibt es jetzt einen Filter „Probleme“, der nur Warnungen und Fehler anzeigt.",
+            "Deutlich geringere CPU-Auslastung beim Start und im Hintergrund (Tray).",
         ],
     },
     Entry {

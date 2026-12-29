@@ -99,8 +99,11 @@ pub fn watch_upstream(
     meta: &'static Meta,
     check: impl Fn() -> anyhow::Result<(String, Option<String>)> + Send + 'static,
 ) {
-    std::thread::spawn(move || loop {
-        let result = check();
+    std::thread::spawn(move || {
+        // Stagger initial upstream version checks to keep startup calm.
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        loop {
+            let result = check();
         let mut notify = None;
         {
             let mut up = common.upstream.lock().unwrap();
@@ -135,7 +138,8 @@ pub fn watch_upstream(
             };
             env.notify_info(&title, &body);
         }
-        common.repaint();
-        std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+            common.repaint();
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        }
     });
 }

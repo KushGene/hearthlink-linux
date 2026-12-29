@@ -168,10 +168,26 @@ fn main() -> eframe::Result<()> {
             );
             let has_tray = tray.is_some();
             if let Some(handle) = tray {
-                // Refresh the tray's status lines now and then.
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
-                    handle.update(|_| {});
+                let tray_services = services.clone();
+                let tray_updates = updates.clone();
+                // Push DBusMenu updates only when tray-visible state actually changes.
+                std::thread::spawn(move || {
+                    let snapshot = || {
+                        let states: Vec<_> = tray_services
+                            .iter()
+                            .map(|s| (s.enabled(), s.common().is_busy(), s.common().health(), s.summary()))
+                            .collect();
+                        (core::i18n::is_de(), tray_updates.newer().map(|r| r.version), states)
+                    };
+                    let mut last = snapshot();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let now = snapshot();
+                        if now != last {
+                            last = now;
+                            handle.update(|_| {});
+                        }
+                    }
                 });
             }
             if start_hidden && wayland {

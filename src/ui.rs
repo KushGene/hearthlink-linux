@@ -384,6 +384,28 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
     changed
 }
 
+/// Low-CPU spinner (~12.5 FPS instead of egui::Spinner's 60 FPS continuous redraws).
+fn busy_spinner(ui: &mut egui::Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let t = ui.input(|i| i.time);
+    let angle = (t * std::f64::consts::TAU * 1.25) as f32;
+    let r = (size * 0.42).max(2.0);
+    let c = rect.center();
+    let segs = 16usize;
+    let arc = std::f32::consts::TAU * 0.72;
+    let mut prev = egui::pos2(c.x + angle.cos() * r, c.y + angle.sin() * r);
+    for i in 1..=segs {
+        let a = angle + arc * (i as f32 / segs as f32);
+        let next = egui::pos2(c.x + a.cos() * r, c.y + a.sin() * r);
+        ui.painter().line_segment([prev, next], Stroke::new((size * 0.14).max(1.5), color));
+        prev = next;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+}
+
 /// A rounded status label with a coloured dot.
 fn pill(ui: &mut egui::Ui, h: Health, text: &str, busy: bool) {
     let c = health_color(h);
@@ -396,7 +418,7 @@ fn pill(ui: &mut egui::Ui, h: Health, text: &str, busy: bool) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if busy {
-                    ui.add(egui::Spinner::new().size(12.0).color(c));
+                    busy_spinner(ui, 12.0, c);
                 } else {
                     dot(ui, c);
                 }
@@ -447,6 +469,8 @@ pub struct App {
     compact: bool,
     /// A tray host answered: closing can hide the window into it.
     tray: bool,
+    /// True while hidden/minimized into the tray so idle timers pause.
+    window_hidden: bool,
     /// Activity log filter per service: true = warnings & errors only.
     log_issues_only: HashMap<&'static str, bool>,
 }
@@ -558,6 +582,7 @@ impl App {
             disk_loading: Default::default(),
             compact: false,
             tray,
+            window_hidden: false,
             log_issues_only: HashMap::new(),
         }
     }
@@ -797,7 +822,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             if busy && enabled {
-                                                ui.add(egui::Spinner::new().size(11.0).color(health_color(Health::Busy)));
+                                                busy_spinner(ui, 11.0, health_color(Health::Busy));
                                             } else {
                                                 dot(ui, health_color(if enabled { h } else { Health::Off }));
                                             }
@@ -1221,8 +1246,8 @@ impl App {
                 });
             }
             match &status {
-                Status::Checking => { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Checking for updates…", "Suche nach Updates…")); }); }
-                Status::Working(message) => { ui.horizontal_wrapped(|ui| { ui.spinner(); ui.label(message); }); }
+                Status::Checking => { ui.horizontal(|ui| { busy_spinner(ui, 14.0, health_color(Health::Busy)); ui.label(tr("Checking for updates…", "Suche nach Updates…")); }); }
+                Status::Working(message) => { ui.horizontal_wrapped(|ui| { busy_spinner(ui, 14.0, health_color(Health::Busy)); ui.label(message); }); }
                 Status::Error(message) => { ui.colored_label(health_color(Health::Error), message); }
                 Status::InstallerOpened(message) => { ui.label(message); }
                 Status::Ready(restart) => {
@@ -1503,7 +1528,7 @@ impl App {
             ui.add_space(6.0);
             if d.at == 0 {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    busy_spinner(ui, 14.0, MUTED);
                     ui.label(RichText::new(tr("Looking at the game folders…", "Prüfe Spielordner…")).color(MUTED));
                 });
             } else if d.games.is_empty() {
@@ -1675,12 +1700,7 @@ fn log_time(t: i64) -> String {
 }
 
 fn wow_running_cached() -> bool {
-    static CACHE: Mutex<(i64, bool)> = Mutex::new((0, false));
-    let mut c = CACHE.lock().unwrap();
-    if core::now_unix() - c.0 > 5 {
-        *c = (core::now_unix(), crate::core::wow::game_running());
-    }
-    c.1
+    crate::core::wow::game_running()
 }
 
 fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
@@ -1735,12 +1755,17 @@ impl eframe::App for App {
             }
         }
         if self.show_window.swap(false, Ordering::SeqCst) {
+            self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        if ctx.input(|i| i.focused) {
+            self.window_hidden = false;
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.env.config.read().unwrap().close_to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.window_hidden = true;
             // Without a tray there'd be no way back to a hidden window.
             if self.wayland || !self.tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1775,8 +1800,11 @@ impl eframe::App for App {
                 });
             });
         });
-        // Status changes come from worker threads; keep the clock-like texts fresh too.
-        ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        // Status changes come from worker threads and wake immediately; refresh relative
+        // timestamps periodically only while the window is visible.
+        if !self.window_hidden && ctx.input(|i| i.viewport().minimized != Some(true)) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        }
     }
 }
 

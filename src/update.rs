@@ -275,14 +275,18 @@ pub fn how_to_update() -> &'static str {
 }
 
 pub fn start(env: Arc<Env>, updates: Arc<Updates>) {
-    std::thread::spawn(move || loop {
-        // Never discard a pending restart or an active installation on a timer.
-        if !updates.busy.swap(true, Ordering::SeqCst) {
-            if !matches!(*updates.status.lock().unwrap(), Status::Ready(_) | Status::InstallerOpened(_)) {
-                updates.check(&env);
+    std::thread::spawn(move || {
+        // Stagger initial update check slightly after startup.
+        std::thread::sleep(Duration::from_secs(8));
+        loop {
+            // Never discard a pending restart or an active installation on a timer.
+            if !updates.busy.swap(true, Ordering::SeqCst) {
+                if !matches!(*updates.status.lock().unwrap(), Status::Ready(_) | Status::InstallerOpened(_)) {
+                    updates.check(&env);
+                }
+                updates.busy.store(false, Ordering::SeqCst);
             }
-            updates.busy.store(false, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(6 * 3600));
         }
-        std::thread::sleep(Duration::from_secs(6 * 3600));
     });
 }

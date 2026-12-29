@@ -24,6 +24,7 @@
 - Added English and German UI localization (`System`, `English`, `Deutsch`) across the app, tray menu, notifications, and services.
 - Added an in-app **What's new** view with an unread badge for curated, user-friendly release highlights.
 - GitHub releases now extract the matching section from `CHANGELOG.md` with a compare diff link, and publish the same notes in `hearthlink-update.json`.
+- Performance: read only the PE `.rsrc` section for WoW executable versions (serialized across startup threads), switched Wowhead `DBCache.bin`/`WDB` scanning to zero-copy with `(mtime, size)` caching, shared a 4-second `/proc` cache, throttled busy spinners (~12.5 FPS), paused idle repaints while hidden/minimized, backed off `wowhead::sync_loop` when WoW is not running, sent tray DBus updates only on state changes, and staggered initial background checks.
 
 ### Visual refinements
 

@@ -200,9 +200,13 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn open(sub_dir: &str, base: &str, sub: &str, locale: &str, build: u32) -> Self {
+    fn path_for(sub_dir: &str, base: &str, sub: &str, locale: &str, build: u32) -> PathBuf {
         let build = if build != 0 { format!("_{build}") } else { String::new() };
-        let path = data_dir().join("cache").join(sub_dir).join(format!("{base}_{sub}_{locale}{build}.mf2"));
+        data_dir().join("cache").join(sub_dir).join(format!("{base}_{sub}_{locale}{build}.mf2"))
+    }
+
+    fn open(sub_dir: &str, base: &str, sub: &str, locale: &str, build: u32) -> Self {
+        let path = Self::path_for(sub_dir, base, sub, locale, build);
         let mut entries = HashMap::new();
         if let Ok(d) = fs::read(&path) {
             if d.len() >= 16 && &d[0..4] == b"FMHW" && u32::from_le_bytes(d[4..8].try_into().unwrap()) == 2 {
@@ -285,17 +289,16 @@ struct WdbFile {
     path: PathBuf,
     kind: u32,
     locale: String,
-    header: Vec<u8>,
-    records: Vec<(i32, Vec<u8>)>,
+    data: Vec<u8>,
+    records: Vec<(i32, std::ops::Range<usize>)>,
     manifest: Manifest,
 }
 
-fn read_wdb(path: &Path) -> Option<(Vec<u8>, Vec<(i32, Vec<u8>)>)> {
+fn read_wdb(path: &Path) -> Option<(Vec<u8>, Vec<(i32, std::ops::Range<usize>)>)> {
     let d = fs::read(path).ok()?;
     if d.len() < 24 {
         return None;
     }
-    let header = d[..24].to_vec();
     let mut recs = Vec::new();
     let mut p = 24;
     while p + 8 <= d.len() {
@@ -303,14 +306,14 @@ fn read_wdb(path: &Path) -> Option<(Vec<u8>, Vec<(i32, Vec<u8>)>)> {
         let len = i32::from_le_bytes(d[p + 4..p + 8].try_into().unwrap());
         p += 8;
         let n = len.max(0) as usize;
-        let body = d.get(p..(p + n).min(d.len())).unwrap_or_default().to_vec();
+        let end = (p + n).min(d.len());
+        recs.push((id, p..end));
         p += n;
-        recs.push((id, body));
         if id <= 0 || len <= 0 {
             break;
         }
     }
-    Some((header, recs))
+    Some((d, recs))
 }
 
 fn load_wdbs(game: &GameFolder) -> Vec<WdbFile> {
@@ -322,15 +325,15 @@ fn load_wdbs(game: &GameFolder) -> Vec<WdbFile> {
     for locale in locales {
         for (kind, name) in WDB_FILES.iter().enumerate() {
             let path = root.join(&locale).join(name);
-            let Some((header, records)) = read_wdb(&path) else { continue };
+            let Some((data, records)) = read_wdb(&path) else { continue };
             let base = name.trim_end_matches(".wdb");
             let mut manifest = Manifest::open("wdbcache", base, game.branch.short, &locale, 0);
-            for (id, body) in &records {
-                if *id > 0 && !body.is_empty() {
-                    manifest.update(kind as u32, *id as u32, md5(body));
+            for (id, range) in &records {
+                if *id > 0 && !range.is_empty() {
+                    manifest.update(kind as u32, *id as u32, md5(&data[range.clone()]));
                 }
             }
-            out.push(WdbFile { path, kind: kind as u32, locale: locale.clone(), header, records, manifest });
+            out.push(WdbFile { path, kind: kind as u32, locale: locale.clone(), data, records, manifest });
         }
     }
     out
@@ -339,15 +342,16 @@ fn load_wdbs(game: &GameFolder) -> Vec<WdbFile> {
 /// The upload body for one WDB file: its header, then the new records, then a (0, 0)
 /// terminator when the file had one.
 fn pack_wdb(w: &mut WdbFile) -> (Vec<u8>, usize) {
-    let mut out = w.header.clone();
+    let mut out = w.data[..24].to_vec();
     let mut n = 0;
-    for (id, body) in &w.records {
+    for (id, range) in &w.records {
         if *id == 0 {
             out.extend_from_slice(&0i32.to_le_bytes());
             out.extend_from_slice(&0i32.to_le_bytes());
             break;
         }
         if w.manifest.should_upload(w.kind, *id as u32) {
+            let body = &w.data[range.clone()];
             out.extend_from_slice(&id.to_le_bytes());
             out.extend_from_slice(&(body.len() as i32).to_le_bytes());
             out.extend_from_slice(body);
@@ -366,17 +370,27 @@ struct DbEntry {
     push_id: i32,
     file_id: u32,
     entry_id: u32,
-    raw: Vec<u8>, // entry header + data, as uploaded
+    range: std::ops::Range<usize>, // entry header + data slice inside DbCacheFile::data
 }
 
 struct DbCacheFile {
     #[allow(dead_code)]
     path: PathBuf,
     locale: String,
-    header: Vec<u8>,
+    data: Vec<u8>,
     entries: Vec<DbEntry>,
     header_size: usize,
     manifest: Manifest,
+}
+
+fn read_dbcache_build(path: &Path) -> Option<u32> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 12];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"XFTH" {
+        return None;
+    }
+    Some(u32::from_le_bytes(hdr[8..12].try_into().ok()?))
 }
 
 fn read_dbcache(path: &Path) -> Option<(Vec<u8>, u32, usize, Vec<DbEntry>)> {
@@ -387,7 +401,7 @@ fn read_dbcache(path: &Path) -> Option<(Vec<u8>, u32, usize, Vec<DbEntry>)> {
     let version = u32::from_le_bytes(d[4..8].try_into().unwrap());
     let build = u32::from_le_bytes(d[8..12].try_into().unwrap());
     let hsize = if version == 8 { 28 } else { 32 };
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity((d.len() / (hsize + 48)).max(16));
     let mut p = 44;
     while p + hsize <= d.len() {
         let h = &d[p..p + hsize];
@@ -408,15 +422,15 @@ fn read_dbcache(path: &Path) -> Option<(Vec<u8>, u32, usize, Vec<DbEntry>)> {
         if end > d.len() {
             break;
         }
-        entries.push(DbEntry { push_id: push, file_id: file, entry_id: entry, raw: d[p..end].to_vec() });
+        entries.push(DbEntry { push_id: push, file_id: file, entry_id: entry, range: p..end });
         p = end;
     }
-    Some((d[..44].to_vec(), build, hsize, entries))
+    Some((d, build, hsize, entries))
 }
 
 /// Tables the client ignores when an entry carries no data and no push id.
 fn ignore_entry(e: &DbEntry, header_size: usize) -> bool {
-    (e.file_id == 0xDF2F53CF || e.file_id == 0xAFC190D1) && e.raw.len() == header_size && e.push_id == -1
+    (e.file_id == 0xDF2F53CF || e.file_id == 0xAFC190D1) && e.range.len() == header_size && e.push_id == -1
 }
 
 /// Keeps only one winning entry per `(file_id, entry_id)`: the highest `push_id`,
@@ -449,26 +463,26 @@ fn load_dbcaches(game: &GameFolder) -> Vec<DbCacheFile> {
     let root = game.flavor.path.join("Cache").join("ADB");
     for locale in LOCALES {
         let path = root.join(locale).join("DBCache.bin");
-        let Some((header, build, hsize, entries)) = read_dbcache(&path) else { continue };
+        let Some((data, build, hsize, entries)) = read_dbcache(&path) else { continue };
         let mut manifest = Manifest::open("dbcache", "DBCache", game.branch.short, locale, build);
         let entries = select_newest_db_entries(entries, hsize);
         for e in &entries {
-            manifest.update(e.file_id, e.entry_id, md5(&e.raw));
+            manifest.update(e.file_id, e.entry_id, md5(&data[e.range.clone()]));
         }
-        out.push(DbCacheFile { path, locale: locale.into(), header, entries, header_size: hsize, manifest });
+        out.push(DbCacheFile { path, locale: locale.into(), data, entries, header_size: hsize, manifest });
     }
     out
 }
 
 fn pack_dbcache(f: &mut DbCacheFile) -> (Vec<u8>, usize) {
-    let mut out = f.header.clone();
+    let mut out = f.data[..44].to_vec();
     let mut n = 0;
     for e in &f.entries {
         if ignore_entry(e, f.header_size) {
             continue;
         }
         if f.manifest.should_upload(e.file_id, e.entry_id) {
-            out.extend_from_slice(&e.raw);
+            out.extend_from_slice(&f.data[e.range.clone()]);
             n += 1;
             f.manifest.clear_new(e.file_id, e.entry_id);
         }
@@ -1024,11 +1038,20 @@ pub struct Wowhead {
     inner: Arc<Inner>,
 }
 
+type FileStamp = Option<(u64, SystemTime)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
 struct Inner {
     env: Arc<Env>,
     common: Arc<Common>,
     cfg: Mutex<Config>,
     pending: Mutex<Pending>,
+    scan_wdb_cache: Mutex<HashMap<PathBuf, (FileStamp, FileStamp, usize)>>,
+    scan_dbc_cache: Mutex<HashMap<PathBuf, (FileStamp, FileStamp, usize)>>,
     login: Mutex<LoginState>,
     http: reqwest::blocking::Client,
     looter_note: Mutex<String>,
@@ -1050,6 +1073,8 @@ impl Wowhead {
             common: Arc::new(Common::default()),
             cfg: Mutex::new(cfg),
             pending: Mutex::new(Pending::default()),
+            scan_wdb_cache: Mutex::new(HashMap::new()),
+            scan_dbc_cache: Mutex::new(HashMap::new()),
             login: Mutex::new(LoginState::default()),
             http: core::http_client(&user_agent(), 120),
             looter_note: Mutex::new(String::new()),
@@ -1134,12 +1159,74 @@ impl Inner {
         (!what.is_empty()).then(|| what.join(" and "))
     }
 
+    fn count_wdb_new(&self, g: &GameFolder) -> usize {
+        let mut total = 0;
+        let root = g.flavor.path.join("Cache").join("WDB");
+        let Ok(rd) = fs::read_dir(&root) else { return 0 };
+        let mut locales: Vec<String> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        locales.sort();
+        for locale in locales {
+            for (kind, name) in WDB_FILES.iter().enumerate() {
+                let path = root.join(&locale).join(name);
+                let Some(w_stamp) = file_stamp(&path) else { continue };
+                let base = name.trim_end_matches(".wdb");
+                let mf_path = Manifest::path_for("wdbcache", base, g.branch.short, &locale, 0);
+                let mf_stamp = file_stamp(&mf_path);
+                if let Some((cs, ms, n)) = self.scan_wdb_cache.lock().unwrap().get(&path) {
+                    if *cs == Some(w_stamp) && *ms == mf_stamp {
+                        total += *n;
+                        continue;
+                    }
+                }
+                let Some((data, records)) = read_wdb(&path) else { continue };
+                let mut manifest = Manifest::open("wdbcache", base, g.branch.short, &locale, 0);
+                for (id, range) in &records {
+                    if *id > 0 && !range.is_empty() {
+                        manifest.update(kind as u32, *id as u32, md5(&data[range.clone()]));
+                    }
+                }
+                let n = manifest.new_count();
+                self.scan_wdb_cache.lock().unwrap().insert(path, (Some(w_stamp), mf_stamp, n));
+                total += n;
+            }
+        }
+        total
+    }
+
+    fn count_dbc_new(&self, g: &GameFolder) -> usize {
+        let mut total = 0;
+        let root = g.flavor.path.join("Cache").join("ADB");
+        for locale in LOCALES {
+            let path = root.join(locale).join("DBCache.bin");
+            let Some(d_stamp) = file_stamp(&path) else { continue };
+            let Some(build) = read_dbcache_build(&path) else { continue };
+            let mf_path = Manifest::path_for("dbcache", "DBCache", g.branch.short, locale, build);
+            let mf_stamp = file_stamp(&mf_path);
+            if let Some((cs, ms, n)) = self.scan_dbc_cache.lock().unwrap().get(&path) {
+                if *cs == Some(d_stamp) && *ms == mf_stamp {
+                    total += *n;
+                    continue;
+                }
+            }
+            let Some((data, build, hsize, entries)) = read_dbcache(&path) else { continue };
+            let mut manifest = Manifest::open("dbcache", "DBCache", g.branch.short, locale, build);
+            let entries = select_newest_db_entries(entries, hsize);
+            for e in &entries {
+                manifest.update(e.file_id, e.entry_id, md5(&data[e.range.clone()]));
+            }
+            let n = manifest.new_count();
+            self.scan_dbc_cache.lock().unwrap().insert(path, (Some(d_stamp), mf_stamp, n));
+            total += n;
+        }
+        total
+    }
+
     fn scan(&self) -> Pending {
         let mut p = Pending { scanned_at: now_unix(), ..Default::default() };
         let mut accounts = std::collections::BTreeSet::new();
         for g in self.games() {
-            let wdb: usize = load_wdbs(&g).iter().map(|w| w.manifest.new_count()).sum();
-            let hotfixes: usize = load_dbcaches(&g).iter().map(|f| f.manifest.new_count()).sum();
+            let wdb = self.count_wdb_new(&g);
+            let hotfixes = self.count_dbc_new(&g);
             let looter_installed = g.flavor.addons_dir().join("+Wowhead_Looter").is_dir();
             let all_looter = load_looter_files(&g);
             let looter_files = all_looter.len();
@@ -1487,23 +1574,29 @@ impl Inner {
         self.scan();
     }
 
-    /// The in-game sync: every 2 seconds, like the Windows client's sync timer.
+    /// The in-game sync: polls every 2 seconds while WoW runs (like the Windows client),
+    /// and backs off to 10 seconds when no WoW client is running.
     fn sync_loop(self: Arc<Self>) {
         loop {
-            std::thread::sleep(Duration::from_secs(2));
             let on = {
                 let cfg = self.cfg.lock().unwrap();
                 cfg.enabled && cfg.in_game_sync
             };
-            if on {
-                self.sync_tick();
+            let wait = if on {
+                if self.sync_tick() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(10)
+                }
             } else {
                 self.sync.lock().unwrap().files.clear();
-            }
+                Duration::from_secs(30)
+            };
+            std::thread::sleep(wait);
         }
     }
 
-    fn sync_tick(&self) {
+    fn sync_tick(&self) -> bool {
         let mut st = self.sync.lock().unwrap();
         let now = Instant::now();
         if st.running_checked.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10)) {
@@ -1512,7 +1605,7 @@ impl Inner {
         }
         if st.running.is_empty() {
             st.files.clear();
-            return;
+            return false;
         }
         // Mark the sync first, then look for an upload: one of the two always sees the other.
         self.sync_busy.store(true, Ordering::SeqCst);
@@ -1553,6 +1646,7 @@ impl Inner {
             }
         }
         self.sync_busy.store(false, Ordering::SeqCst);
+        true
     }
 
     /// Looks at one account's Looter file and sends its sync request if it has a new one.
@@ -2511,18 +2605,25 @@ mod tests {
     fn dbcache_dedupes_ties_and_clears_after_save() {
         let dir = tempfile::tempdir().unwrap();
         let mf_path = dir.path().join("DBCache_test.mf2");
-        let make_entries = || {
-            vec![
+        let make_data = || {
+            let mut data = vec![0u8; 44];
+            let mut push = |push_id: i32, file_id: u32, entry_id: u32, raw: &[u8]| {
+                let start = data.len();
+                data.extend_from_slice(raw);
+                DbEntry { push_id, file_id, entry_id, range: start..data.len() }
+            };
+            let entries = vec![
                 // Older push should lose to push 107411.
-                DbEntry { push_id: 100, file_id: 1, entry_id: 42, raw: b"old-payload".to_vec() },
+                push(100, 1, 42, b"old-payload"),
                 // Duplicate entries at same highest push_id with different raw bytes: latest must win.
-                DbEntry { push_id: 107411, file_id: 1, entry_id: 42, raw: b"first-raw".to_vec() },
-                DbEntry { push_id: 107411, file_id: 1, entry_id: 42, raw: b"second-raw-newer".to_vec() },
+                push(107411, 1, 42, b"first-raw"),
+                push(107411, 1, 42, b"second-raw-newer"),
                 // Lower push appearing later must still lose.
-                DbEntry { push_id: 200, file_id: 1, entry_id: 42, raw: b"stale-later".to_vec() },
+                push(200, 1, 42, b"stale-later"),
                 // Ignored placeholder entry (exact header size, push_id -1, ignored file_id).
-                DbEntry { push_id: -1, file_id: 0xDF2F53CF, entry_id: 99, raw: vec![0u8; 32] },
-            ]
+                push(-1, 0xDF2F53CF, 99, &[0u8; 32]),
+            ];
+            (data, entries)
         };
 
         let load_manifest = |path: &Path| {
@@ -2542,18 +2643,19 @@ mod tests {
         };
 
         // First scan: 1 winning entry, packs the latest raw bytes, saves manifest.
-        let selected = select_newest_db_entries(make_entries(), 32);
+        let (data, entries) = make_data();
+        let selected = select_newest_db_entries(entries, 32);
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].raw, b"second-raw-newer");
+        assert_eq!(&data[selected[0].range.clone()], b"second-raw-newer");
         let mut manifest = load_manifest(&mf_path);
         for e in &selected {
-            manifest.update(e.file_id, e.entry_id, md5(&e.raw));
+            manifest.update(e.file_id, e.entry_id, md5(&data[e.range.clone()]));
         }
         assert_eq!(manifest.new_count(), 1);
         let mut db = DbCacheFile {
             path: dir.path().join("DBCache.bin"),
             locale: "deDE".into(),
-            header: vec![0u8; 44],
+            data,
             entries: selected,
             header_size: 32,
             manifest,
@@ -2565,10 +2667,11 @@ mod tests {
         db.manifest.save().unwrap();
 
         // Second scan after reopening saved manifest: must report 0 new (no re-upload loop).
-        let selected2 = select_newest_db_entries(make_entries(), 32);
+        let (data2, entries2) = make_data();
+        let selected2 = select_newest_db_entries(entries2, 32);
         let mut manifest2 = load_manifest(&mf_path);
         for e in &selected2 {
-            manifest2.update(e.file_id, e.entry_id, md5(&e.raw));
+            manifest2.update(e.file_id, e.entry_id, md5(&data2[e.range.clone()]));
         }
         assert_eq!(manifest2.new_count(), 0);
     }
