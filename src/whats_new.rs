@@ -29,7 +29,7 @@ impl Entry {
 pub const RELEASES: &[Entry] = &[
     Entry {
         version: "1.6.1",
-        date: "2026-12-28",
+        date: "2026-12-29",
         summary_en: "Clearer addon notices, German & English support, and smoother everyday use.",
         summary_de: "Klarere Addon-Hinweise, Deutsch & Englisch sowie eine angenehmere Bedienung.",
         items_en: &[

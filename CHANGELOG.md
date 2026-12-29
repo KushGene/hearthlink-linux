@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.6.1 (2026-12-28)
+## 1.6.1 (2026-12-29)
 
 ### Missing addons & status clarity
 
