@@ -28,6 +28,7 @@ pub static META: Meta = Meta {
     id: "tsm",
     name: "TradeSkillMaster",
     tagline: "The official TSM desktop app: auction data for the TSM addon",
+    tagline_de: "Die offizielle TSM-Desktop-App: Auktionsdaten für das TSM-Addon",
     icon: include_bytes!("../../assets/icons/tsm.png"),
     website: "https://www.tradeskillmaster.com/",
     upstream_app: "TradeSkillMaster app",
@@ -735,15 +736,31 @@ impl Inner {
                 let any_tsm = addons.iter().any(|(_, tsm, _)| *tsm);
                 let tsm_without_helper = addons.iter().any(|(_, tsm, helper)| *tsm && !*helper);
                 let (h, t) = match installed_version() {
-                    None => (Health::Attention, "Not installed yet".to_string()),
-                    Some(_) if !addons.is_empty() && tsm_without_helper => {
-                        (Health::Attention, "TradeSkillMaster_AppHelper addon missing".to_string())
-                    }
-                    Some(_) if !addons.is_empty() && !any_both && !any_tsm => {
-                        (Health::Attention, "TSM in-game addon missing".to_string())
-                    }
-                    Some(v) if staged_dir().exists() => (Health::Ok, format!("Version {v} · update ready, put in place at the next start")),
-                    Some(v) => (Health::Ok, format!("Version {v} · {}", if running { "running" } else { "not running" })),
+                    None => (Health::Attention, core::i18n::tr("Not installed yet", "Noch nicht installiert").to_string()),
+                    Some(_) if !addons.is_empty() && tsm_without_helper => (
+                        Health::Attention,
+                        core::i18n::tr("TradeSkillMaster_AppHelper addon missing", "Addon TradeSkillMaster_AppHelper fehlt").to_string(),
+                    ),
+                    Some(_) if !addons.is_empty() && !any_both && !any_tsm => (
+                        Health::Attention,
+                        core::i18n::tr("TSM in-game addon missing", "TSM-Addon im Spiel fehlt").to_string(),
+                    ),
+                    Some(v) if staged_dir().exists() => (
+                        Health::Ok,
+                        if core::i18n::is_de() {
+                            format!("Version {v} · Update bereit (beim nächsten Start)")
+                        } else {
+                            format!("Version {v} · update ready, put in place at the next start")
+                        },
+                    ),
+                    Some(v) => (
+                        Health::Ok,
+                        if core::i18n::is_de() {
+                            format!("Version {v} · {}", if running { "läuft" } else { "gestoppt" })
+                        } else {
+                            format!("Version {v} · {}", if running { "running" } else { "not running" })
+                        },
+                    ),
                 };
                 c.set_health(h, t);
             }
@@ -780,7 +797,7 @@ impl Service for Tsm {
         self.inner.common.wake();
     }
     fn action_label(&self) -> &'static str {
-        "Open the app"
+        core::i18n::tr("Open the app", "App öffnen")
     }
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::EXTERNAL
@@ -804,6 +821,7 @@ impl Service for Tsm {
             });
         };
 
+        use core::i18n::{is_de, tr};
         let addons = i.addon_flavors.lock().unwrap().clone();
         let any_both = addons.iter().any(|(_, tsm, helper)| *tsm && *helper);
         let tsm_without_helper = addons.iter().any(|(_, tsm, helper)| *tsm && !*helper);
@@ -813,25 +831,28 @@ impl Service for Tsm {
                 .map(|(name, tsm, helper)| {
                     let ok = *tsm && *helper;
                     let detail = match (*tsm, *helper) {
-                        (true, true) => "installed",
-                        (true, false) => "AppHelper missing",
-                        (false, true) => "TSM addon missing",
-                        (false, false) => "missing",
+                        (true, true) => tr("installed", "installiert"),
+                        (true, false) => tr("AppHelper missing", "AppHelper fehlt"),
+                        (false, true) => tr("TSM addon missing", "TSM-Addon fehlt"),
+                        (false, false) => tr("missing", "fehlt"),
                     };
                     (name.as_str(), ok, detail)
                 })
                 .collect();
             let title = if tsm_without_helper {
-                "TradeSkillMaster_AppHelper addon missing"
+                tr("TradeSkillMaster_AppHelper addon missing", "Addon TradeSkillMaster_AppHelper fehlt")
             } else {
-                "TradeSkillMaster in-game addon missing"
+                tr("TradeSkillMaster in-game addon missing", "TradeSkillMaster-Addon fehlt")
             };
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
                 title,
-                "The TSM desktop app needs both TradeSkillMaster and TradeSkillMaster_AppHelper installed in WoW to pass auction data into the game.",
+                tr(
+                    "The TSM desktop app needs both TradeSkillMaster and TradeSkillMaster_AppHelper installed in WoW to pass auction data into the game.",
+                    "Die TSM-Desktop-App benötigt sowohl TradeSkillMaster als auch TradeSkillMaster_AppHelper in WoW, um Auktionsdaten ins Spiel zu übertragen.",
+                ),
                 |ui| {
                     crate::ui::flavor_badges(ui, &badges);
                     ui.hyperlink_to(
@@ -846,30 +867,47 @@ impl Service for Tsm {
             );
         }
 
-        crate::ui::section(ui, "App", |ui| {
-            crate::ui::hint(ui, "Hearthlink installs and updates TSM's own Linux app. Sign in and pick your realms in the app.");
+        crate::ui::section(ui, tr("App", "App"), |ui| {
+            crate::ui::hint(
+                ui,
+                tr(
+                    "Hearthlink installs and updates TSM's own Linux app. Sign in and pick your realms in the app.",
+                    "Hearthlink installiert und aktualisiert die offizielle TSM-App für Linux. Melde dich in der App an und wähle deine Realms.",
+                ),
+            );
             ui.horizontal_wrapped(|ui| {
                 match &version {
                     Some(v) => {
                         ui.label(format!("Version {v}"));
                         if let Some(l) = &latest {
                             if core::version_cmp(&l.version, v).is_gt() {
-                                ui.colored_label(crate::ui::ACCENT, format!("{} is available (updating automatically)", l.version));
+                                ui.colored_label(
+                                    crate::ui::ACCENT,
+                                    if is_de() {
+                                        format!("{} ist verfügbar (aktualisiert automatisch)", l.version)
+                                    } else {
+                                        format!("{} is available (updating automatically)", l.version)
+                                    },
+                                );
                             }
                         }
-                        ui.weak(if running { "running" } else { "not running" });
+                        ui.weak(if running { tr("running", "läuft") } else { tr("not running", "gestoppt") });
                     }
                     None => {
-                        ui.label("Not installed yet.");
+                        ui.label(tr("Not installed yet.", "Noch nicht installiert."));
                     }
                 }
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if crate::ui::primary(ui, version.is_some() && cfg.enabled, crate::ui::icon::EXTERNAL, "Open TradeSkillMaster").clicked() {
+                if crate::ui::primary(ui, version.is_some() && cfg.enabled, crate::ui::icon::EXTERNAL, tr("Open TradeSkillMaster", "TradeSkillMaster öffnen")).clicked() {
                     self.upload_now();
                 }
-                let label = if version.is_some() { "Check for updates" } else { "Install it" };
+                let label = if version.is_some() {
+                    tr("Check for updates", "Nach Updates suchen")
+                } else {
+                    tr("Install it", "Installieren")
+                };
                 if ui.add_enabled(!busy, egui::Button::new(crate::ui::ib(crate::ui::icon::DOWNLOAD, label))).clicked() {
                     spawn(Box::new(|i| match i.release() {
                         Ok(r) => {
@@ -888,9 +926,9 @@ impl Service for Tsm {
             });
         });
 
-        crate::ui::section(ui, "Options", |ui| {
+        crate::ui::section(ui, tr("Options", "Optionen"), |ui| {
             let mut menu = cfg.menu_entry;
-            if ui.checkbox(&mut menu, "Show TradeSkillMaster in my app menu").changed() {
+            if ui.checkbox(&mut menu, tr("Show TradeSkillMaster in my app menu", "TradeSkillMaster im Anwendungsmenü anzeigen")).changed() {
                 i.cfg.lock().unwrap().menu_entry = menu;
                 i.save();
                 let i = i.clone();
@@ -900,9 +938,19 @@ impl Service for Tsm {
                 });
             }
             if let Some(entry) = i.foreign_entry.lock().unwrap().as_ref() {
-                ui.weak(format!("There is already a TradeSkillMaster menu entry ({}), so Hearthlink doesn't add one.", entry.display()));
+                ui.weak(if is_de() {
+                    format!("Es gibt bereits einen TradeSkillMaster-Menüeintrag ({}), daher legt Hearthlink keinen neuen an.", entry.display())
+                } else {
+                    format!("There is already a TradeSkillMaster menu entry ({}), so Hearthlink doesn't add one.", entry.display())
+                });
             }
-            crate::ui::hint(ui, "TSM starts and stops with Hearthlink. Closing its window keeps it running in its own tray icon.");
+            crate::ui::hint(
+                ui,
+                tr(
+                    "TSM starts and stops with Hearthlink. Closing its window keeps it running in its own tray icon.",
+                    "TSM startet und schließt mit Hearthlink. Schließen des Fensters lässt es im eigenen Tray weiterlaufen.",
+                ),
+            );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if crate::ui::confirm_button(
@@ -910,13 +958,16 @@ impl Service for Tsm {
                     "tsm-remove",
                     !busy && version.is_some(),
                     crate::ui::icon::TRASH,
-                    "Remove the app",
-                    "Confirm remove",
-                    Some("Deletes the app Hearthlink installed and its menu entry, and turns this off. TSM's own settings and login stay."),
+                    tr("Remove the app", "App entfernen"),
+                    tr("Confirm remove", "Entfernen bestätigen"),
+                    Some(tr(
+                        "Deletes the app Hearthlink installed and its menu entry, and turns this off. TSM's own settings and login stay.",
+                        "Löscht die von Hearthlink installierte App und ihren Menüeintrag und schaltet diesen Dienst aus. TSM-Einstellungen und Login bleiben erhalten.",
+                    )),
                 ) {
                     spawn(Box::new(|i| i.remove()));
                 }
-                if ui.button(crate::ui::ib(crate::ui::icon::FOLDER, "Settings folder")).clicked() {
+                if ui.button(crate::ui::ib(crate::ui::icon::FOLDER, tr("Settings folder", "Einstellungsordner"))).clicked() {
                     // The app runs on the host, so its settings are in the host's ~/.config.
                     let _ = open::that(core::host_config_dir().join("TradeSkillMaster"));
                 }

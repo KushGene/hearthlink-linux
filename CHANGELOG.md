@@ -21,6 +21,9 @@
 - Added **Sync all** on Overview, separated active and turned-off services, made full cards clickable, and switched enabled cards in `Attention`/`Error` state to contextual setup actions.
 - Added two-step inline confirmation buttons for destructive actions (`Log out`, `Unlink`, team `Remove`, TSM `Remove the app`).
 - Added an **Issues** filter (warnings & errors) to the Activity log, **Settings…** to the tray menu, clickable `~/`-shortened paths, and unified **Log in / Log out** terminology.
+- Added English and German UI localization (`System`, `English`, `Deutsch`) across the app, tray menu, notifications, and services.
+- Added an in-app **What's new** view with an unread badge for curated, user-friendly release highlights.
+- GitHub releases now extract the matching section from `CHANGELOG.md` with a compare diff link, and publish the same notes in `hearthlink-update.json`.
 
 ### Visual refinements
 

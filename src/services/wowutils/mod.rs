@@ -32,6 +32,7 @@ pub static META: Meta = Meta {
     id: "wowutils",
     name: "WowUtils",
     tagline: "Character data and raid wishlists for wowutils.com",
+    tagline_de: "Charakterdaten und Raid-Wunschlisten für wowutils.com",
     icon: include_bytes!("../../../assets/icons/wowutils.png"),
     website: "https://wowutils.com/bridge",
     upstream_app: "WowUtils Bridge",
@@ -762,7 +763,7 @@ impl Inner {
     fn tick(&self) {
         let addon_flavors = self.refresh_addon_flavors();
         if self.token().is_none() {
-            self.common.set_health(Health::Attention, "Not logged in");
+            self.common.set_health(Health::Attention, core::i18n::tr("Not logged in", "Nicht angemeldet"));
             return;
         }
         let now = core::now_unix();
@@ -822,19 +823,38 @@ impl Inner {
                     })
                 });
                 let (h, text) = if addon_flavors.is_empty() {
-                    (Health::Attention, "No WoW game folder found".to_string())
+                    (Health::Attention, core::i18n::tr("No WoW game folder found", "Kein WoW-Spielordner gefunden").to_string())
                 } else if !addon_flavors.iter().any(|(_, _, has)| *has) {
-                    (Health::Attention, "WowUtils addon missing".to_string())
+                    (Health::Attention, core::i18n::tr("WowUtils addon missing", "WowUtils-Addon fehlt").to_string())
                 } else if missing_for_selected {
-                    (Health::Attention, "WowUtils addon missing in some WoW versions".to_string())
+                    (
+                        Health::Attention,
+                        core::i18n::tr(
+                            "WowUtils addon missing in some WoW versions",
+                            "WowUtils-Addon fehlt in einigen WoW-Versionen",
+                        )
+                        .to_string(),
+                    )
                 } else if last > 0 {
-                    (Health::Ok, format!("{who} · last sent {}", core::ago(last)))
+                    let msg = if core::i18n::is_de() {
+                        format!("{who} · zuletzt gesendet {}", core::ago(last))
+                    } else {
+                        format!("{who} · last sent {}", core::ago(last))
+                    };
+                    (Health::Ok, msg)
                 } else {
-                    (Health::Ok, format!("Logged in as {who}"))
+                    let msg = if core::i18n::is_de() {
+                        format!("Angemeldet als {who}")
+                    } else {
+                        format!("Logged in as {who}")
+                    };
+                    (Health::Ok, msg)
                 };
                 self.common.set_health(h, text);
             }
-            Err(ApiError::SignedOut) => self.common.set_health(Health::Attention, "Logged out, log in again"),
+            Err(ApiError::SignedOut) => self
+                .common
+                .set_health(Health::Attention, core::i18n::tr("Logged out, log in again", "Abgemeldet, bitte erneut anmelden")),
             Err(ApiError::Upgrade) => {
                 self.common.set_health(Health::Error, "WowUtils needs a newer app");
                 self.common.error("WowUtils asks for a newer Bridge than the one this app is based on. Syncing waits for a Hearthlink update.");
@@ -898,16 +918,16 @@ impl Service for WowUtils {
         });
     }
     fn action_label(&self) -> &'static str {
-        "Sync now"
+        core::i18n::tr("Sync now", "Jetzt synchronisieren")
     }
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::SYNC
     }
     fn card_action(&self) -> super::CardAction {
         if self.inner.token().is_none() {
-            super::CardAction::Open(crate::ui::icon::SIGN_IN, "Log in")
+            super::CardAction::Open(crate::ui::icon::SIGN_IN, core::i18n::tr("Log in", "Anmelden"))
         } else if matches!(self.common().health().0, Health::Attention | Health::Error) {
-            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, core::i18n::tr("Fix setup", "Einrichten"))
         } else {
             super::CardAction::Run(self.action_icon(), self.action_label())
         }
@@ -932,16 +952,20 @@ impl Service for WowUtils {
         let cfg = i.cfg.lock().unwrap().clone();
         let busy = i.common.is_busy();
 
+        use core::i18n::{is_de, tr};
         let addon_flavors = i.st.lock().unwrap().addon_flavors.clone();
         if addon_flavors.is_empty() && i.env.wow_root().is_none() {
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "No WoW game folders found",
-                "Check your World of Warcraft folder in Settings so Hearthlink can sync WowUtils.",
+                tr("No WoW game folders found", "Keine WoW-Spielordner gefunden"),
+                tr(
+                    "Check your World of Warcraft folder in Settings so Hearthlink can sync WowUtils.",
+                    "Prüfe deinen World-of-Warcraft-Ordner in den Einstellungen, damit Hearthlink WowUtils synchronisieren kann.",
+                ),
                 |ui| {
-                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, "Open Settings")).clicked() {
+                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, tr("Open Settings", "Einstellungen öffnen"))).clicked() {
                         i.env.navigate("settings");
                     }
                 },
@@ -949,20 +973,23 @@ impl Service for WowUtils {
         } else if !addon_flavors.is_empty() && addon_flavors.iter().any(|(_, _, has)| !*has) {
             let all_missing = addon_flavors.iter().all(|(_, _, has)| !*has);
             let title = if all_missing {
-                "WowUtils addon missing"
+                tr("WowUtils addon missing", "WowUtils-Addon fehlt")
             } else {
-                "WowUtils addon missing in some WoW versions"
+                tr("WowUtils addon missing in some WoW versions", "WowUtils-Addon fehlt in einigen WoW-Versionen")
             };
             let badges: Vec<(&str, bool, &str)> = addon_flavors
                 .iter()
-                .map(|(name, _, has)| (name.as_str(), *has, if *has { "installed" } else { "missing" }))
+                .map(|(name, _, has)| (name.as_str(), *has, if *has { tr("installed", "installiert") } else { tr("missing", "fehlt") }))
                 .collect();
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
                 title,
-                "The WowUtils addon collects your character data and receives wishlists. Install it with an addon manager:",
+                tr(
+                    "The WowUtils addon collects your character data and receives wishlists. Install it with an addon manager:",
+                    "Das WowUtils-Addon sammelt deine Charakterdaten und empfängt Wunschlisten. Installiere es über einen Addon-Manager:",
+                ),
                 |ui| {
                     crate::ui::flavor_badges(ui, &badges);
                     ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "CurseForge"), "https://www.curseforge.com/wow/addons/wowutils");
@@ -971,31 +998,49 @@ impl Service for WowUtils {
             );
         }
 
-        crate::ui::section(ui, "Account", |ui| {
+        crate::ui::section(ui, tr("Account", "Konto"), |ui| {
             let signing = i.st.lock().unwrap().signing_in.clone();
             if let Some(url) = signing {
-                ui.label("Waiting for you to log in on wowutils.com in your browser…");
+                ui.label(tr(
+                    "Waiting for you to log in on wowutils.com in your browser…",
+                    "Warte auf die Anmeldung auf wowutils.com im Browser…",
+                ));
                 ui.horizontal(|ui| {
-                    if ui.button(crate::ui::ib(crate::ui::icon::EXTERNAL, "Open the page again")).clicked() {
+                    if ui.button(crate::ui::ib(crate::ui::icon::EXTERNAL, tr("Open the page again", "Seite erneut öffnen"))).clicked() {
                         let _ = open::that(&url);
                     }
-                    if ui.button(crate::ui::ib(crate::ui::icon::COPY, "Copy link")).clicked() {
+                    if ui.button(crate::ui::ib(crate::ui::icon::COPY, tr("Copy link", "Link kopieren"))).clicked() {
                         ui.ctx().copy_text(url.clone());
                     }
-                    if ui.button(crate::ui::ib(crate::ui::icon::X, "Cancel")).clicked() {
+                    if ui.button(crate::ui::ib(crate::ui::icon::X, tr("Cancel", "Abbrechen"))).clicked() {
                         i.st.lock().unwrap().signing_in = None;
                     }
                 });
             } else if cfg.token.is_empty() {
-                ui.label("Log in to link this PC to your WowUtils account.");
-                if crate::ui::primary(ui, !busy, crate::ui::icon::SIGN_IN, "Log in to WowUtils").clicked() {
+                ui.label(tr(
+                    "Log in to link this PC to your WowUtils account.",
+                    "Melde dich an, um diesen PC mit deinem WowUtils-Konto zu verknüpfen.",
+                ));
+                if crate::ui::primary(ui, !busy, crate::ui::icon::SIGN_IN, tr("Log in to WowUtils", "Bei WowUtils anmelden")).clicked() {
                     let i = i.clone();
                     std::thread::spawn(move || i.sign_in());
                 }
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(format!("Logged in as {}", cfg.battletag));
-                    if crate::ui::confirm_button(ui, "wu-logout", true, crate::ui::icon::SIGN_OUT, "Log out", "Confirm log out", None) {
+                    ui.label(if is_de() {
+                        format!("Angemeldet als {}", cfg.battletag)
+                    } else {
+                        format!("Logged in as {}", cfg.battletag)
+                    });
+                    if crate::ui::confirm_button(
+                        ui,
+                        "wu-logout",
+                        true,
+                        crate::ui::icon::SIGN_OUT,
+                        tr("Log out", "Abmelden"),
+                        tr("Confirm log out", "Abmelden bestätigen"),
+                        None,
+                    ) {
                         let i = i.clone();
                         std::thread::spawn(move || i.sign_out());
                     }
@@ -1007,15 +1052,24 @@ impl Service for WowUtils {
             return;
         }
 
-        crate::ui::section(ui, "Raid groups", |ui| {
-            crate::ui::hint(ui, "Wishlists and droptimizers of the ticked groups go into the game.");
+        crate::ui::section(ui, tr("Raid groups", "Raidgruppen"), |ui| {
+            crate::ui::hint(
+                ui,
+                tr(
+                    "Wishlists and droptimizers of the ticked groups go into the game.",
+                    "Wunschlisten und Droptimizer der ausgewählten Gruppen werden ins Spiel geschrieben.",
+                ),
+            );
             let groups = i.st.lock().unwrap().groups.clone();
             match groups {
                 None => {
-                    ui.label("Loading your raid groups…");
+                    ui.label(tr("Loading your raid groups…", "Lade deine Raidgruppen…"));
                 }
                 Some(g) if g.is_empty() => {
-                    ui.label("No raid groups yet. Join or create one on WowUtils, then refresh.");
+                    ui.label(tr(
+                        "No raid groups yet. Join or create one on WowUtils, then refresh.",
+                        "Noch keine Raidgruppen. Tritt auf WowUtils einer bei oder erstelle eine und aktualisiere dann.",
+                    ));
                 }
                 Some(g) => {
                     let mut c = cfg.clone();
@@ -1043,7 +1097,7 @@ impl Service for WowUtils {
                     }
                 }
             }
-            if ui.add_enabled(!busy, egui::Button::new(crate::ui::ib(crate::ui::icon::SYNC, "Refresh"))).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(crate::ui::ib(crate::ui::icon::SYNC, tr("Refresh", "Aktualisieren")))).clicked() {
                 let mut st = i.st.lock().unwrap();
                 st.next_groups_poll = 0;
                 st.next_data_poll = 0;
@@ -1052,17 +1106,23 @@ impl Service for WowUtils {
             }
         });
 
-        crate::ui::section(ui, "Character data", |ui| {
+        crate::ui::section(ui, tr("Character data", "Charakterdaten"), |ui| {
             let accounts = i.st.lock().unwrap().accounts.clone();
             let mut c = cfg.clone();
             if accounts.is_empty() {
-                ui.label(egui::RichText::new("No addon data yet. Play with the addon, then log out or /reload.").color(egui::Color32::from_rgb(0x8B, 0x90, 0x99)));
+                ui.label(
+                    egui::RichText::new(tr(
+                        "No addon data yet. Play with the addon, then log out or /reload.",
+                        "Noch keine Addon-Daten. Spiele mit dem Addon und logge dich aus oder nutze /reload.",
+                    ))
+                    .color(egui::Color32::from_rgb(0x8B, 0x90, 0x99)),
+                );
             } else {
                 let cols = [
-                    crate::ui::TableCol { label: "Send", weight: 0.7, right_align: false },
-                    crate::ui::TableCol { label: "Account", weight: 2.6, right_align: false },
-                    crate::ui::TableCol { label: "Chars", weight: 0.8, right_align: true },
-                    crate::ui::TableCol { label: "Status", weight: 3.0, right_align: false },
+                    crate::ui::TableCol { label: tr("Send", "Senden"), weight: 0.7, right_align: false },
+                    crate::ui::TableCol { label: tr("Account", "Account"), weight: 2.6, right_align: false },
+                    crate::ui::TableCol { label: tr("Chars", "Chars"), weight: 0.8, right_align: true },
+                    crate::ui::TableCol { label: tr("Status", "Status"), weight: 3.0, right_align: false },
                 ];
                 crate::ui::full_width_table(ui, &cols, &accounts, |ui, ci, a| match ci {
                     0 => {
@@ -1094,16 +1154,20 @@ impl Service for WowUtils {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if crate::ui::primary(ui, !busy, crate::ui::icon::UPLOAD, "Sync now").clicked() {
+                if crate::ui::primary(ui, !busy, crate::ui::icon::UPLOAD, tr("Sync now", "Jetzt synchronisieren")).clicked() {
                     self.upload_now();
                 }
                 if cfg.last_upload > 0 {
-                    ui.weak(format!("Last sent {}", core::ago(cfg.last_upload)));
+                    ui.weak(if is_de() {
+                        format!("Zuletzt gesendet {}", core::ago(cfg.last_upload))
+                    } else {
+                        format!("Last sent {}", core::ago(cfg.last_upload))
+                    });
                 }
             });
         });
 
-        crate::ui::section(ui, "Loot history (RCLootCouncil)", |ui| {
+        crate::ui::section(ui, tr("Loot history (RCLootCouncil)", "Loot-Historie (RCLootCouncil)"), |ui| {
             let (groups, loot) = {
                 let st = i.st.lock().unwrap();
                 (st.groups.clone().unwrap_or_default(), st.loot.clone())
@@ -1113,10 +1177,22 @@ impl Service for WowUtils {
                 .filter(|g| g.can_import_loot_history && g.game != "forever")
                 .collect();
             if open.is_empty() {
-                crate::ui::hint(ui, "None of your groups takes loot history yet. A group admin turns it on at wowutils.com.");
+                crate::ui::hint(
+                    ui,
+                    tr(
+                        "None of your groups takes loot history yet. A group admin turns it on at wowutils.com.",
+                        "Keine deiner Gruppen nimmt derzeit Loot-Historie entgegen. Ein Admin kann dies auf wowutils.com aktivieren.",
+                    ),
+                );
                 return;
             }
-            crate::ui::hint(ui, "RCLootCouncil awards go to the ticked groups' loot history. Deleted awards go to the admins for review.");
+            crate::ui::hint(
+                ui,
+                tr(
+                    "RCLootCouncil awards go to the ticked groups' loot history. Deleted awards go to the admins for review.",
+                    "RCLootCouncil-Vergaben gehen an die ausgewählten Gruppen. Gelöschte Vergaben werden den Admins zur Prüfung gemeldet.",
+                ),
+            );
             let mut c = cfg.clone();
             for g in &open {
                 let name = if g.name.is_empty() { g.id.clone() } else { g.name.clone() };

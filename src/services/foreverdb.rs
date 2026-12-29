@@ -16,6 +16,7 @@ pub static META: Meta = Meta {
     id: "foreverdb",
     name: "ForeverDB",
     tagline: "Uploads for foreverdb.net and keeps its addons current (WoW Forever)",
+    tagline_de: "Uploads für foreverdb.net und aktuelle Addons (WoW Forever)",
     icon: include_bytes!("../../assets/icons/foreverdb.png"),
     website: "https://foreverdb.net/uploader",
     upstream_app: "ForeverDB Uploader",
@@ -297,7 +298,7 @@ impl Inner {
             let cfg = self.cfg.lock().unwrap().clone();
             if !cfg.enabled {
                 self.stop_watch();
-                c.set_health(Health::Off, "Turned off");
+                c.set_health(Health::Off, core::i18n::tr("Turned off", "Ausgeschaltet"));
                 c.sleep(Duration::from_secs(30));
                 continue;
             }
@@ -356,15 +357,22 @@ impl Inner {
                 lower.contains("not installed") || lower.starts_with("(none")
             });
             let (h, t) = if !linked {
-                (Health::Attention, "Not linked to a ForeverDB account".to_string())
+                (Health::Attention, core::i18n::tr("Not linked to a ForeverDB account", "Nicht mit ForeverDB verknüpft").to_string())
             } else if no_folder_now {
-                (Health::Attention, "No WoW Forever game folder found".to_string())
+                (Health::Attention, core::i18n::tr("No WoW Forever game folder found", "Kein WoW-Forever-Ordner gefunden").to_string())
             } else if addon_missing {
-                (Health::Attention, "ForeverDB addon not installed".to_string())
+                (Health::Attention, core::i18n::tr("ForeverDB addon not installed", "ForeverDB-Addon nicht installiert").to_string())
             } else {
                 match st.last_upload() {
-                    Some(last) if !last.starts_with("(none") && !last.starts_with("never") => (Health::Ok, format!("Last upload {last}")),
-                    _ => (Health::Ok, "Ready, nothing uploaded yet".to_string()),
+                    Some(last) if !last.starts_with("(none") && !last.starts_with("never") => {
+                        let msg = if core::i18n::is_de() {
+                            format!("Letzter Upload: {last}")
+                        } else {
+                            format!("Last upload {last}")
+                        };
+                        (Health::Ok, msg)
+                    }
+                    _ => (Health::Ok, core::i18n::tr("Ready, nothing uploaded yet", "Bereit, noch nichts hochgeladen").to_string()),
                 }
             };
             if !c.is_busy() {
@@ -401,9 +409,9 @@ impl Service for ForeverDb {
         let st = self.inner.status.lock().unwrap();
         let linked = st.get("Account").is_some_and(|a| !a.starts_with("not") && a != "–");
         if !linked {
-            super::CardAction::Open(crate::ui::icon::LINK, "Link account")
+            super::CardAction::Open(crate::ui::icon::LINK, core::i18n::tr("Link account", "Verknüpfen"))
         } else if matches!(self.common().health().0, Health::Attention | Health::Error) {
-            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, core::i18n::tr("Fix setup", "Einrichten"))
         } else {
             super::CardAction::Run(self.action_icon(), self.action_label())
         }
@@ -424,6 +432,7 @@ impl Service for ForeverDb {
 
     fn ui(&self, ui: &mut egui::Ui) {
         use crate::ui::{ib, icon};
+        use core::i18n::{is_de, tr};
         let i = &self.inner;
         let st = i.status.lock().unwrap().clone();
         let cfg = i.cfg.lock().unwrap().clone();
@@ -450,10 +459,13 @@ impl Service for ForeverDb {
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "No WoW Forever game folder found",
-                "Check your World of Warcraft folder in Settings so ForeverDB can install its addon and upload data.",
+                tr("No WoW Forever game folder found", "Kein WoW-Forever-Spielordner gefunden"),
+                tr(
+                    "Check your World of Warcraft folder in Settings so ForeverDB can install its addon and upload data.",
+                    "Prüfe deinen World-of-Warcraft-Ordner in den Einstellungen, damit ForeverDB sein Addon installieren und Daten hochladen kann.",
+                ),
                 |ui| {
-                    if ui.small_button(crate::ui::ib(icon::GEAR, "Open Settings")).clicked() {
+                    if ui.small_button(crate::ui::ib(icon::GEAR, tr("Open Settings", "Einstellungen öffnen"))).clicked() {
                         i.env.navigate("settings");
                     }
                 },
@@ -463,10 +475,13 @@ impl Service for ForeverDb {
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "ForeverDB addon missing",
-                "Install the ForeverDB addon to collect quests, drops and game data in WoW Forever.",
+                tr("ForeverDB addon missing", "ForeverDB-Addon fehlt"),
+                tr(
+                    "Install the ForeverDB addon to collect quests, drops and game data in WoW Forever.",
+                    "Installiere das ForeverDB-Addon, um Quests, Drops und Spieldaten in WoW Forever zu sammeln.",
+                ),
                 |ui| {
-                    if crate::ui::primary(ui, !busy && bin.is_some(), icon::DOWNLOAD, "Install addon").clicked() {
+                    if crate::ui::primary(ui, !busy && bin.is_some(), icon::DOWNLOAD, tr("Install addon", "Addon installieren")).clicked() {
                         spawn(Box::new(|i| {
                             if let Err(e) = i.run(&["update"]) {
                                 i.common.error(format!("Update failed: {e}"));
@@ -478,13 +493,17 @@ impl Service for ForeverDb {
             );
         }
 
-        crate::ui::section(ui, "Account", |ui| {
+        crate::ui::section(ui, tr("Account", "Konto"), |ui| {
             let account = st.get("Account").unwrap_or("–").to_string();
             let linked = !(account.starts_with("not") || account == "–");
             if let Some((code, url)) = i.link.lock().unwrap().clone() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Approve the code {code} on foreverdb.net."));
-                    if ui.button(ib(icon::EXTERNAL, "Open the page")).clicked() {
+                    ui.label(if is_de() {
+                        format!("Bestätige den Code {code} auf foreverdb.net.")
+                    } else {
+                        format!("Approve the code {code} on foreverdb.net.")
+                    });
+                    if ui.button(ib(icon::EXTERNAL, tr("Open the page", "Seite öffnen"))).clicked() {
                         let _ = open::that(&url);
                     }
                 });
@@ -492,18 +511,33 @@ impl Service for ForeverDb {
             ui.horizontal(|ui| {
                 if linked {
                     let name = account.strip_prefix("linked to ").unwrap_or(&account);
-                    ui.label(format!("Linked to {name}"));
-                    if crate::ui::confirm_button(ui, "fdb-unlink", !busy, icon::UNLINK, "Unlink", "Confirm unlink", None) {
+                    ui.label(if is_de() {
+                        format!("Verknüpft mit {name}")
+                    } else {
+                        format!("Linked to {name}")
+                    });
+                    if crate::ui::confirm_button(
+                        ui,
+                        "fdb-unlink",
+                        !busy,
+                        icon::UNLINK,
+                        tr("Unlink", "Trennen"),
+                        tr("Confirm unlink", "Trennen bestätigen"),
+                        None,
+                    ) {
                         spawn(Box::new(|i| {
                             let _ = i.run(&["unlink"]);
                             i.refresh_status();
                         }));
                     }
                 } else {
-                    ui.label("Link your account so your uploads count for you.");
+                    ui.label(tr(
+                        "Link your account so your uploads count for you.",
+                        "Verknüpfe dein Konto, damit deine Uploads dir zugeordnet werden.",
+                    ));
                 }
             });
-            if !linked && crate::ui::primary(ui, !busy && bin.is_some(), icon::LINK, "Link my ForeverDB account").clicked() {
+            if !linked && crate::ui::primary(ui, !busy && bin.is_some(), icon::LINK, tr("Link my ForeverDB account", "ForeverDB-Konto verknüpfen")).clicked() {
                 spawn(Box::new(|i| {
                     i.common.info("Linking: a page opens in your browser to approve the code.");
                     if let Err(e) = i.run(&["link"]) {
@@ -515,7 +549,7 @@ impl Service for ForeverDb {
             }
         });
 
-        crate::ui::section(ui, "Uploads", |ui| {
+        crate::ui::section(ui, tr("Uploads", "Uploads"), |ui| {
             let full_last = st.get("Last upload").unwrap_or("–").to_string();
             let folder_fact = if !folder_raw.starts_with("(none") && folder_raw != "–" && Path::new(&folder_raw).is_dir() {
                 crate::ui::FactValue::Path(PathBuf::from(&folder_raw))
@@ -523,19 +557,22 @@ impl Service for ForeverDb {
                 crate::ui::FactValue::Text(folder_raw.clone(), None)
             };
             let mut rows = vec![
-                ("Game folder", folder_fact),
-                ("Addon", crate::ui::FactValue::Text(addon_raw.clone(), None)),
+                (tr("Game folder", "Spielordner"), folder_fact),
+                (tr("Addon", "Addon"), crate::ui::FactValue::Text(addon_raw.clone(), None)),
             ];
             // The old ForeverDB_Helper is part of the ForeverDB addon now; only list it while one is around.
             if let Some(h) = st.get("Helper addon").filter(|v| !v.starts_with("not")) {
-                rows.push(("Helper addon", crate::ui::FactValue::Text(h.to_string(), None)));
+                rows.push((tr("Helper addon", "Helper-Addon"), crate::ui::FactValue::Text(h.to_string(), None)));
             }
-            rows.push(("Last upload", crate::ui::FactValue::Text(st.last_upload().unwrap_or_else(|| "–".into()), Some(full_last))));
+            rows.push((
+                tr("Last upload", "Letzter Upload"),
+                crate::ui::FactValue::Text(st.last_upload().unwrap_or_else(|| "–".into()), Some(full_last)),
+            ));
             crate::ui::facts_rich(ui, "fdb-status", &rows);
             let folders = i.folders.lock().unwrap().clone();
             if folders.len() > 1 || (folders.len() == 1 && cfg.game_folder.as_deref() != Some(folders[0].path.as_path())) {
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("Use:");
+                    ui.weak(tr("Use:", "Nutzen:"));
                     for f in folders {
                         if ui.add_enabled(!busy, egui::Button::new(f.display_name()).small()).on_hover_text(f.path.display().to_string()).clicked() {
                             let p = f.path.clone();
@@ -546,10 +583,10 @@ impl Service for ForeverDb {
             }
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                if crate::ui::primary(ui, !busy && bin.is_some(), icon::UPLOAD, "Upload now").clicked() {
+                if crate::ui::primary(ui, !busy && bin.is_some(), icon::UPLOAD, tr("Upload now", "Jetzt hochladen")).clicked() {
                     self.upload_now();
                 }
-                if ui.add_enabled(!busy && bin.is_some(), egui::Button::new(ib(icon::DOWNLOAD, "Update addons"))).clicked() {
+                if ui.add_enabled(!busy && bin.is_some(), egui::Button::new(ib(icon::DOWNLOAD, tr("Update addons", "Addons aktualisieren")))).clicked() {
                     spawn(Box::new(|i| {
                         if let Err(e) = i.run(&["update"]) {
                             i.common.error(format!("Update failed: {e}"));
@@ -560,13 +597,26 @@ impl Service for ForeverDb {
             });
             ui.add_space(4.0);
             let mut bg = cfg.background;
-            if ui.checkbox(&mut bg, "Upload automatically after playing").on_hover_text("Also keeps the ForeverDB addons up to date. Runs while Hearthlink runs.").changed() {
+            if ui
+                .checkbox(&mut bg, tr("Upload automatically after playing", "Nach dem Spielen automatisch hochladen"))
+                .on_hover_text(tr(
+                    "Also keeps the ForeverDB addons up to date. Runs while Hearthlink runs.",
+                    "Hält auch die ForeverDB-Addons aktuell. Läuft, solange Hearthlink geöffnet ist.",
+                ))
+                .changed()
+            {
                 i.cfg.lock().unwrap().background = bg;
                 i.save();
                 i.common.wake();
             }
             if st.get("Background").is_some_and(|v| v.starts_with("on")) {
-                crate::ui::hint(ui, "The uploader's own background service is on, so Hearthlink leaves this to it.");
+                crate::ui::hint(
+                    ui,
+                    tr(
+                        "The uploader's own background service is on, so Hearthlink leaves this to it.",
+                        "Der eigene Hintergrunddienst des Uploaders ist aktiv, daher überlässt Hearthlink ihm die Aufgabe.",
+                    ),
+                );
             }
         });
 
@@ -582,30 +632,30 @@ impl Service for ForeverDb {
                         }
                     }
                     None => {
-                        ui.label("The official uploader isn't installed yet.");
+                        ui.label(tr("The official uploader isn't installed yet.", "Der offizielle Uploader ist noch nicht installiert."));
                     }
                 }
             });
             if let Some(d) = st.get("Data") {
-                ui.weak(format!("Addon data {d}"));
+                ui.weak(format!("{} {d}", tr("Addon data", "Addon-Daten")));
             }
             ui.horizontal_wrapped(|ui| {
-                if bin.is_none() && ui.add_enabled(!busy, egui::Button::new(ib(icon::DOWNLOAD, "Install it"))).clicked() {
+                if bin.is_none() && ui.add_enabled(!busy, egui::Button::new(ib(icon::DOWNLOAD, tr("Install it", "Installieren")))).clicked() {
                     spawn(Box::new(|i| {
                         if let Err(e) = i.install() {
                             i.common.error(format!("Couldn't install: {}", core::friendly_error(&e)));
                         }
                     }));
                 }
-                if ui.add_enabled(!busy && bin.is_some(), egui::Button::new(ib(icon::SYNC, "Refresh"))).clicked() {
+                if ui.add_enabled(!busy && bin.is_some(), egui::Button::new(ib(icon::SYNC, tr("Refresh", "Aktualisieren")))).clicked() {
                     spawn(Box::new(|i| i.refresh_status()));
                 }
-                if ui.button(ib(icon::FILE, "Uploader log")).clicked() {
+                if ui.button(ib(icon::FILE, tr("Uploader log", "Uploader-Log"))).clicked() {
                     if let Some(l) = st.get("Log") {
                         let _ = open::that(l);
                     }
                 }
-                ui.hyperlink_to(ib(icon::EXTERNAL, "What is sent"), "https://foreverdb.net/uploader");
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("What is sent", "Was gesendet wird")), "https://foreverdb.net/uploader");
             });
         });
     }

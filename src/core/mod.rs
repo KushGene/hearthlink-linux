@@ -1,4 +1,5 @@
 pub mod dialog;
+pub mod i18n;
 pub mod lua;
 pub mod oauth;
 pub mod store;
@@ -154,16 +155,19 @@ impl Notify {
     pub const ALL: [Notify; 3] = [Notify::Off, Notify::Important, Notify::All];
     pub fn label(self) -> &'static str {
         match self {
-            Notify::Off => "Off",
-            Notify::Important => "Important only",
-            Notify::All => "All",
+            Notify::Off => i18n::tr("Off", "Aus"),
+            Notify::Important => i18n::tr("Important only", "Nur Wichtiges"),
+            Notify::All => i18n::tr("All", "Alle"),
         }
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Notify::Off => "No desktop notifications.",
-            Notify::Important => "Problems, things you need to do, and Hearthlink updates.",
-            Notify::All => "Also every finished upload and sync.",
+            Notify::Off => i18n::tr("No desktop notifications.", "Keine Desktop-Benachrichtigungen."),
+            Notify::Important => i18n::tr(
+                "Problems, things you need to do, and Hearthlink updates.",
+                "Probleme, nötige Aktionen und Hearthlink-Updates.",
+            ),
+            Notify::All => i18n::tr("Also every finished upload and sync.", "Außerdem jeder abgeschlossene Upload und Sync."),
         }
     }
 }
@@ -187,6 +191,10 @@ pub struct GlobalConfig {
     pub first_run_done: bool,
     /// Newest Hearthlink release the user was already told about.
     pub notified_app_version: Option<String>,
+    /// UI language preference (defaults to following the system locale).
+    pub language: i18n::LangPref,
+    /// Latest Hearthlink version whose "What's new" highlights the user has opened.
+    pub last_seen_changelog: Option<String>,
 }
 
 impl Default for GlobalConfig {
@@ -200,6 +208,8 @@ impl Default for GlobalConfig {
             dismissed_upstream: Default::default(),
             first_run_done: false,
             notified_app_version: None,
+            language: i18n::LangPref::Auto,
+            last_seen_changelog: None,
         }
     }
 }
@@ -374,6 +384,7 @@ impl Env {
         if cfg.wow_root.as_ref().is_none_or(|p| !wow::is_install_root(p)) {
             cfg.wow_root = wow::detect_installs().into_iter().next().or(cfg.wow_root);
         }
+        i18n::set_pref(cfg.language);
         Arc::new(Self { config: RwLock::new(cfg), ctx: Mutex::new(None), goto: Mutex::new(None) })
     }
 
@@ -453,9 +464,9 @@ pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn friendly_error(e: &dyn std::fmt::Display) -> String {
     let s = e.to_string();
     if s.contains("dns error") || s.contains("Connection refused") || s.contains("error sending request") {
-        "couldn't reach the site (no internet connection?)".into()
+        i18n::tr("couldn't reach the site (no internet connection?)", "Seite nicht erreichbar (keine Internetverbindung?)").into()
     } else if s.contains("timed out") || s.contains("operation timed out") {
-        "the connection timed out".into()
+        i18n::tr("the connection timed out", "Zeitüberschreitung der Verbindung").into()
     } else {
         s
     }
@@ -478,15 +489,25 @@ pub fn fmt_time(t: i64) -> String {
 
 pub fn ago(t: i64) -> String {
     if t <= 0 {
-        return "never".into();
+        return i18n::tr("never", "nie").into();
     }
     let d = now_unix() - t;
-    match d {
-        d if d < 60 => "just now".into(),
-        d if d < 3600 => format!("{} min ago", d / 60),
-        d if d < 86400 => format!("{} h ago", d / 3600),
-        d if d < 2 * 86400 => "1 day ago".into(),
-        d => format!("{} days ago", d / 86400),
+    if i18n::is_de() {
+        match d {
+            d if d < 60 => "gerade eben".into(),
+            d if d < 3600 => format!("vor {} Min.", d / 60),
+            d if d < 86400 => format!("vor {} Std.", d / 3600),
+            d if d < 2 * 86400 => "vor 1 Tag".into(),
+            d => format!("vor {} Tagen", d / 86400),
+        }
+    } else {
+        match d {
+            d if d < 60 => "just now".into(),
+            d if d < 3600 => format!("{} min ago", d / 60),
+            d if d < 86400 => format!("{} h ago", d / 3600),
+            d if d < 2 * 86400 => "1 day ago".into(),
+            d => format!("{} days ago", d / 86400),
+        }
     }
 }
 

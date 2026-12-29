@@ -30,6 +30,7 @@ pub static META: Meta = Meta {
     id: "wowaudit",
     name: "wowaudit",
     tagline: "Wishlists, loot history and companion data for wowaudit.com",
+    tagline_de: "Wunschlisten, Loot-Historie und Companion-Daten für wowaudit.com",
     icon: include_bytes!("../../assets/icons/wowaudit.png"),
     website: "https://wowaudit.com/desktop",
     upstream_app: "wowaudit desktop client",
@@ -671,7 +672,7 @@ impl Inner {
         let addon_flavors = self.refresh_addon_flavors();
         let cfg = self.cfg.lock().unwrap().clone();
         if cfg.teams.is_empty() && cfg.token.is_empty() {
-            self.common.set_health(Health::Attention, "Add a team or log in");
+            self.common.set_health(Health::Attention, core::i18n::tr("Add a team or log in", "Team hinzufügen oder anmelden"));
             return;
         }
         let now = core::now_unix();
@@ -708,11 +709,16 @@ impl Inner {
                     missing.push("WowauditCompanion");
                 }
                 let (h, text) = if addon_flavors.is_empty() {
-                    (Health::Attention, "No WoW game folder found".to_string())
+                    (Health::Attention, core::i18n::tr("No WoW game folder found", "Kein WoW-Spielordner gefunden").to_string())
                 } else if !missing.is_empty() {
-                    (Health::Attention, format!("Missing addon: {}", missing.join(", ")))
+                    let prefix = core::i18n::tr("Missing addon", "Addon fehlt");
+                    (Health::Attention, format!("{prefix}: {}", missing.join(", ")))
                 } else {
-                    let who = if c.battletag.is_empty() { "Not logged in".to_string() } else { c.battletag.clone() };
+                    let who = if c.battletag.is_empty() {
+                        core::i18n::tr("Not logged in", "Nicht angemeldet").to_string()
+                    } else {
+                        c.battletag.clone()
+                    };
                     let teams = c.teams.iter().filter(|t| t.valid).count();
                     (Health::Ok, format!("{who} · {teams} team(s)"))
                 };
@@ -767,7 +773,7 @@ impl Service for WowAudit {
         });
     }
     fn action_label(&self) -> &'static str {
-        "Sync now"
+        core::i18n::tr("Sync now", "Jetzt synchronisieren")
     }
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::SYNC
@@ -775,9 +781,9 @@ impl Service for WowAudit {
     fn card_action(&self) -> super::CardAction {
         let c = self.inner.cfg.lock().unwrap();
         if c.teams.is_empty() && c.token.is_empty() {
-            super::CardAction::Open(crate::ui::icon::LINK, "Set up")
+            super::CardAction::Open(crate::ui::icon::LINK, core::i18n::tr("Set up", "Einrichten"))
         } else if matches!(self.common().health().0, Health::Attention | Health::Error) {
-            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, core::i18n::tr("Fix setup", "Einrichten"))
         } else {
             super::CardAction::Run(self.action_icon(), self.action_label())
         }
@@ -789,12 +795,19 @@ impl Service for WowAudit {
         });
     }
     fn ui(&self, ui: &mut egui::Ui) {
+        use core::i18n::{is_de, tr};
         let i = &self.inner;
         let cfg = i.cfg.lock().unwrap().clone();
         let busy = i.common.is_busy();
 
-        crate::ui::section(ui, "Teams", |ui| {
-            crate::ui::hint(ui, "Find the key on wowaudit.com under Team settings → API.");
+        crate::ui::section(ui, tr("Teams", "Teams"), |ui| {
+            crate::ui::hint(
+                ui,
+                tr(
+                    "Find the key on wowaudit.com under Team settings → API.",
+                    "Den Schlüssel findest du auf wowaudit.com unter Team-Einstellungen → API.",
+                ),
+            );
             let mut remove = None;
             for (n, t) in cfg.teams.iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
@@ -807,15 +820,15 @@ impl Service for WowAudit {
                         }
                     }
                     if !t.url.is_empty() {
-                        ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "Open"), &t.url);
+                        ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, tr("Open", "Öffnen")), &t.url);
                     }
                     if crate::ui::confirm_button(
                         ui,
                         ("wa-team-rm", n),
                         true,
                         crate::ui::icon::TRASH,
-                        "Remove",
-                        "Remove team",
+                        tr("Remove", "Entfernen"),
+                        tr("Remove team", "Team entfernen"),
                         None,
                     ) {
                         remove = Some(n);
@@ -830,10 +843,15 @@ impl Service for WowAudit {
             }
             ui.horizontal(|ui| {
                 let mut st = i.st.lock().unwrap();
-                let key_edit = ui.add(egui::TextEdit::singleline(&mut st.key_input).hint_text("Team API key").password(true).desired_width(260.0));
+                let key_edit = ui.add(
+                    egui::TextEdit::singleline(&mut st.key_input)
+                        .hint_text(tr("Team API key", "Team-API-Schlüssel"))
+                        .password(true)
+                        .desired_width(260.0),
+                );
                 let submitted = key_edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
                 let can = !st.key_input.trim().is_empty() && !st.adding_team;
-                if (crate::ui::primary(ui, can, crate::ui::icon::LINK, "Add team").clicked() || submitted) && can {
+                if (crate::ui::primary(ui, can, crate::ui::icon::LINK, tr("Add team", "Team hinzufügen")).clicked() || submitted) && can {
                     let key = std::mem::take(&mut st.key_input);
                     st.adding_team = true;
                     drop(st);
@@ -847,37 +865,55 @@ impl Service for WowAudit {
             });
         });
 
-        crate::ui::section(ui, "Account", |ui| {
+        crate::ui::section(ui, tr("Account", "Konto"), |ui| {
             let signing = i.st.lock().unwrap().signing_in.clone();
             if let Some(link) = signing {
-                ui.label("Waiting for you to log in on wowaudit.com in your browser…");
+                ui.label(tr(
+                    "Waiting for you to log in on wowaudit.com in your browser…",
+                    "Warte auf die Anmeldung auf wowaudit.com im Browser…",
+                ));
                 ui.horizontal(|ui| {
-                    if ui.button(crate::ui::ib(crate::ui::icon::EXTERNAL, "Open the page again")).clicked() {
+                    if ui.button(crate::ui::ib(crate::ui::icon::EXTERNAL, tr("Open the page again", "Seite erneut öffnen"))).clicked() {
                         let _ = open::that(&link);
                     }
-                    if ui.button(crate::ui::ib(crate::ui::icon::COPY, "Copy link")).clicked() {
+                    if ui.button(crate::ui::ib(crate::ui::icon::COPY, tr("Copy link", "Link kopieren"))).clicked() {
                         ui.ctx().copy_text(link.clone());
                     }
-                    if ui.button(crate::ui::ib(crate::ui::icon::X, "Cancel")).clicked() {
+                    if ui.button(crate::ui::ib(crate::ui::icon::X, tr("Cancel", "Abbrechen"))).clicked() {
                         i.st.lock().unwrap().signing_in = None;
                     }
                 });
             } else if cfg.token.is_empty() {
-                ui.label("Log in to send WowauditCompanion data (no team needed).");
-                if crate::ui::primary(ui, !busy, crate::ui::icon::SIGN_IN, "Log in to wowaudit").clicked() {
+                ui.label(tr(
+                    "Log in to send WowauditCompanion data (no team needed).",
+                    "Melde dich an, um WowauditCompanion-Daten zu senden (kein Team nötig).",
+                ));
+                if crate::ui::primary(ui, !busy, crate::ui::icon::SIGN_IN, tr("Log in to wowaudit", "Bei wowaudit anmelden")).clicked() {
                     let i = i.clone();
                     std::thread::spawn(move || i.sign_in());
                 }
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(format!("Logged in as {}", cfg.battletag));
-                    if crate::ui::confirm_button(ui, "wa-logout", true, crate::ui::icon::SIGN_OUT, "Log out", "Confirm log out", None) {
+                    ui.label(if is_de() {
+                        format!("Angemeldet als {}", cfg.battletag)
+                    } else {
+                        format!("Logged in as {}", cfg.battletag)
+                    });
+                    if crate::ui::confirm_button(
+                        ui,
+                        "wa-logout",
+                        true,
+                        crate::ui::icon::SIGN_OUT,
+                        tr("Log out", "Abmelden"),
+                        tr("Confirm log out", "Abmelden bestätigen"),
+                        None,
+                    ) {
                         let mut c = i.cfg.lock().unwrap();
                         c.token.clear();
                         c.battletag.clear();
                         drop(c);
                         i.save();
-                        i.common.info("Logged out.");
+                        i.common.info(tr("Logged out.", "Abgemeldet."));
                     }
                 });
             }
@@ -898,10 +934,13 @@ impl Service for WowAudit {
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "No WoW game folders found",
-                "Check your World of Warcraft folder in Settings so Hearthlink can sync wowaudit.",
+                tr("No WoW game folders found", "Keine WoW-Spielordner gefunden"),
+                tr(
+                    "Check your World of Warcraft folder in Settings so Hearthlink can sync wowaudit.",
+                    "Prüfe deinen World-of-Warcraft-Ordner in den Einstellungen, damit Hearthlink wowaudit synchronisieren kann.",
+                ),
                 |ui| {
-                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, "Open Settings")).clicked() {
+                    if ui.small_button(crate::ui::ib(crate::ui::icon::GEAR, tr("Open Settings", "Einstellungen öffnen"))).clicked() {
                         i.env.navigate("settings");
                     }
                 },
@@ -909,10 +948,16 @@ impl Service for WowAudit {
         } else if miss_wish || miss_loot || miss_comp {
             let mut missing_parts = Vec::new();
             if miss_wish {
-                missing_parts.push("wishlists (RCLootCouncil_wowaudit, SimpleLootCouncil or Gargul_wowaudit)");
+                missing_parts.push(tr(
+                    "wishlists (RCLootCouncil_wowaudit, SimpleLootCouncil or Gargul_wowaudit)",
+                    "Wunschlisten (RCLootCouncil_wowaudit, SimpleLootCouncil oder Gargul_wowaudit)",
+                ));
             }
             if miss_loot {
-                missing_parts.push("loot history (RCLootCouncil_wowaudit or Gargul)");
+                missing_parts.push(tr(
+                    "loot history (RCLootCouncil_wowaudit or Gargul)",
+                    "Loot-Historie (RCLootCouncil_wowaudit oder Gargul)",
+                ));
             }
             if miss_comp {
                 missing_parts.push("companion (WowauditCompanion)");
@@ -921,15 +966,20 @@ impl Service for WowAudit {
                 .iter()
                 .map(|f| {
                     let ok = (!miss_wish || f.wishlist) && (!miss_loot || f.loot) && (!miss_comp || f.companion);
-                    (f.name.as_str(), ok, if ok { "ok" } else { "missing addon" })
+                    (f.name.as_str(), ok, if ok { "ok" } else { tr("missing addon", "Addon fehlt") })
                 })
                 .collect();
+            let body = if is_de() {
+                format!("Für aktivierten Sync fehlt: {}.", missing_parts.join(" · "))
+            } else {
+                format!("Missing for enabled sync: {}.", missing_parts.join(" · "))
+            };
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "Required wowaudit addon missing",
-                &format!("Missing for enabled sync: {}.", missing_parts.join(" · ")),
+                tr("Required wowaudit addon missing", "Benötigtes wowaudit-Addon fehlt"),
+                &body,
                 |ui| {
                     crate::ui::flavor_badges(ui, &badges);
                     if miss_wish || miss_loot {
@@ -952,17 +1002,29 @@ impl Service for WowAudit {
             );
         }
 
-        crate::ui::section(ui, "Sync", |ui| {
+        crate::ui::section(ui, tr("Sync", "Sync"), |ui| {
             let mut c = cfg.clone();
-            ui.checkbox(&mut c.wishlists, "Wishlists into RCLootCouncil, SimpleLootCouncil or Gargul");
+            ui.checkbox(
+                &mut c.wishlists,
+                tr(
+                    "Wishlists into RCLootCouncil, SimpleLootCouncil or Gargul",
+                    "Wunschlisten nach RCLootCouncil, SimpleLootCouncil oder Gargul",
+                ),
+            );
             if c.wishlists && !wishlist_status.is_empty() && !miss_wish {
                 ui.indent("wa-wish", |ui| ui.weak(&wishlist_status));
             }
-            ui.checkbox(&mut c.loot_history, "Loot history from RCLootCouncil or Gargul (last 3 months)");
+            ui.checkbox(
+                &mut c.loot_history,
+                tr(
+                    "Loot history from RCLootCouncil or Gargul (last 3 months)",
+                    "Loot-Historie aus RCLootCouncil oder Gargul (letzte 3 Monate)",
+                ),
+            );
             if c.loot_history && !loot_status.is_empty() && !miss_loot {
                 ui.indent("wa-loot", |ui| ui.weak(&loot_status));
             }
-            ui.checkbox(&mut c.companion, "WowauditCompanion data");
+            ui.checkbox(&mut c.companion, tr("WowauditCompanion data", "WowauditCompanion-Daten"));
             if c.companion && !companion_status.is_empty() && !miss_comp {
                 ui.indent("wa-comp", |ui| ui.weak(&companion_status));
             }
@@ -978,11 +1040,15 @@ impl Service for WowAudit {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if crate::ui::primary(ui, !busy, crate::ui::icon::SYNC, "Sync now").clicked() {
+                if crate::ui::primary(ui, !busy, crate::ui::icon::SYNC, tr("Sync now", "Jetzt synchronisieren")).clicked() {
                     self.upload_now();
                 }
                 if cfg.last_sync > 0 {
-                    ui.weak(format!("Last synced {}", core::ago(cfg.last_sync)));
+                    ui.weak(if is_de() {
+                        format!("Zuletzt synchronisiert {}", core::ago(cfg.last_sync))
+                    } else {
+                        format!("Last synced {}", core::ago(cfg.last_sync))
+                    });
                 }
             });
         });

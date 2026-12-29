@@ -1,3 +1,4 @@
+use crate::core::i18n::{is_de, tr};
 use crate::core::{self, Env, Health, Level};
 use crate::services::{CardAction, Meta, Service};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
@@ -36,6 +37,7 @@ pub mod icon {
     pub const X: &str = "\u{E4F6}";
     pub const INFO: &str = "\u{E2CE}";
     pub const ARROW_RIGHT: &str = "\u{E06C}";
+    pub const SPARKLE: &str = "\u{E6A2}";
 }
 
 /// Button text with a leading icon.
@@ -123,7 +125,12 @@ pub fn open_folder_link(ui: &mut egui::Ui, path: &Path) {
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if r.on_hover_text(format!("{full}\nClick to open folder")).clicked() {
+    if r.on_hover_text(format!(
+        "{full}\n{}",
+        tr("Click to open folder", "Klicken, um den Ordner zu öffnen")
+    ))
+    .clicked()
+    {
         let _ = open::that(path);
     }
 }
@@ -258,7 +265,7 @@ pub fn confirm_button(
             ui.data_mut(|d| d.remove::<bool>(pid));
             confirmed = true;
         }
-        if ui.small_button("Cancel").clicked() {
+        if ui.small_button(tr("Cancel", "Abbrechen")).clicked() {
             ui.data_mut(|d| d.remove::<bool>(pid));
         }
         confirmed
@@ -342,7 +349,7 @@ pub fn details(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(10.0);
     card_frame().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::CollapsingHeader::new(RichText::new("Details").strong().color(Color32::from_gray(200)))
+        egui::CollapsingHeader::new(RichText::new(tr("Details", "Details")).strong().color(Color32::from_gray(200)))
             .id_salt(id)
             .default_open(false)
             .show(ui, add);
@@ -407,6 +414,7 @@ fn dot(ui: &mut egui::Ui, color: Color32) {
 enum Page {
     Overview,
     Service(usize),
+    WhatsNew,
     Settings,
 }
 
@@ -563,6 +571,11 @@ impl App {
         core::version_cmp(&latest, s.meta().ported_version).is_gt().then_some(latest)
     }
 
+    fn mark_whats_new_seen(&self) {
+        self.env.config.write().unwrap().last_seen_changelog = Some(env!("CARGO_PKG_VERSION").to_string());
+        self.env.save();
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let compact = self.compact;
         ui.add_space(16.0);
@@ -576,7 +589,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(RichText::new(core::APP_NAME).strong().size(17.0).color(Color32::WHITE));
-                    ui.label(RichText::new("WoW uploaders for Linux").small().color(MUTED));
+                    ui.label(RichText::new(tr("WoW uploaders for Linux", "WoW-Uploader für Linux")).small().color(MUTED));
                 });
             }
         });
@@ -620,10 +633,11 @@ impl App {
             );
         };
         let overview = self.page == Page::Overview;
-        if nav(ui, overview, "Overview", &mut |ui| {
+        let overview_label = tr("Overview", "Übersicht");
+        if nav(ui, overview, overview_label, &mut |ui| {
             nav_icon(ui, icon::HOUSE, overview);
             if !compact {
-                ui.label("Overview");
+                ui.label(overview_label);
             }
         }) {
             self.page = Page::Overview;
@@ -634,7 +648,7 @@ impl App {
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
-                ui.label(RichText::new("SERVICES").small().strong().color(MUTED));
+                ui.label(RichText::new(tr("SERVICES", "DIENSTE")).small().strong().color(MUTED));
             });
         }
         ui.add_space(2.0);
@@ -661,22 +675,34 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     dot(ui, health_color(if enabled { h } else { Health::Off }));
                     if newer.is_some() {
-                        ui.label(RichText::new(icon::WARNING).color(ACCENT)).on_hover_text("The Windows app has a newer version");
+                        ui.label(RichText::new(icon::WARNING).color(ACCENT)).on_hover_text(tr(
+                            "The Windows app has a newer version",
+                            "Die Windows-App hat eine neuere Version",
+                        ));
                     }
                 });
             }) {
                 self.page = Page::Service(i);
             }
         }
+        let has_unread = {
+            let cfg = self.env.config.read().unwrap();
+            crate::whats_new::has_unread(cfg.first_run_done, cfg.last_seen_changelog.as_deref())
+        };
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add_space(if compact { 4.0 } else { 10.0 });
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(MUTED));
                 if let Some(r) = self.updates.newer() {
+                    let tip = if is_de() {
+                        format!("Hearthlink {} ist verfügbar", r.version)
+                    } else {
+                        format!("Hearthlink {} is available", r.version)
+                    };
                     if ui
                         .add(egui::Label::new(RichText::new(icon::DOWNLOAD).color(ACCENT)).sense(egui::Sense::click()))
-                        .on_hover_text(format!("Hearthlink {} is available", r.version))
+                        .on_hover_text(tip)
                         .clicked()
                     {
                         self.page = Page::Overview;
@@ -684,13 +710,43 @@ impl App {
                 }
             });
             let settings = self.page == Page::Settings;
-            if nav(ui, settings, "Settings", &mut |ui| {
+            let settings_label = tr("Settings", "Einstellungen");
+            if nav(ui, settings, settings_label, &mut |ui| {
                 nav_icon(ui, icon::GEAR, settings);
                 if !compact {
-                    ui.label("Settings");
+                    ui.label(settings_label);
                 }
             }) {
                 self.page = Page::Settings;
+            }
+            let whats_new = self.page == Page::WhatsNew;
+            let wn_label = tr("What's new", "Was ist neu");
+            if nav(ui, whats_new, wn_label, &mut |ui| {
+                nav_icon(ui, icon::SPARKLE, whats_new || has_unread);
+                if compact {
+                    if has_unread {
+                        let r = ui.min_rect();
+                        let c = egui::pos2(r.left() + 21.0, r.top() + 2.0);
+                        ui.painter().circle_filled(c, 4.5, SIDEBAR);
+                        ui.painter().circle_filled(c, 3.5, ACCENT);
+                    }
+                    return;
+                }
+                ui.label(wn_label);
+                if has_unread {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(ACCENT)
+                            .corner_radius(CornerRadius::same(255))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(tr("NEW", "NEU")).size(10.0).strong().color(ACCENT_TEXT));
+                            });
+                    });
+                }
+            }) {
+                self.page = Page::WhatsNew;
+                self.mark_whats_new_seen();
             }
         });
     }
@@ -745,14 +801,19 @@ impl App {
                                             } else {
                                                 dot(ui, health_color(if enabled { h } else { Health::Off }));
                                             }
-                                            let status = if enabled { text.clone() } else { "Turned off".into() };
+                                            let status = if enabled { text.clone() } else { tr("Turned off", "Ausgeschaltet").into() };
                                             ui.add(egui::Label::new(RichText::new(&status).color(Color32::from_gray(200))).truncate()).on_hover_text(&status);
                                         });
                                     });
                                 });
                                 if enabled && self.upstream_newer(s.as_ref()).is_some() {
                                     ui.add_space(2.0);
-                                    hint(ui, &ib(icon::WARNING, &format!("A newer {} is out", m.upstream_app)));
+                                    let msg = if is_de() {
+                                        format!("Eine neuere Version von {} ist verfügbar", m.upstream_app)
+                                    } else {
+                                        format!("A newer {} is out", m.upstream_app)
+                                    };
+                                    hint(ui, &ib(icon::WARNING, &msg));
                                 }
                             });
                             let top_resp = ui.interact(top_inner.response.rect, top_id, egui::Sense::click());
@@ -790,7 +851,7 @@ impl App {
                                         }
                                     }
                                 } else {
-                                    let r = ui.button(ib(icon::POWER, "Turn on"));
+                                    let r = ui.button(ib(icon::POWER, tr("Turn on", "Einschalten")));
                                     action_end_x = r.rect.right();
                                     if r.clicked() {
                                         s.set_enabled(true);
@@ -805,7 +866,7 @@ impl App {
                                 bottom.response.rect.max,
                             );
                             if tail_rect.width() > 4.0 {
-                                let tail_resp = ui.interact(tail_rect, tail_id, egui::Sense::click()).on_hover_text("Open");
+                                let tail_resp = ui.interact(tail_rect, tail_id, egui::Sense::click()).on_hover_text(tr("Open", "Öffnen"));
                                 if tail_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
@@ -824,22 +885,35 @@ impl App {
     fn overview(&mut self, ui: &mut egui::Ui) {
         let on: Vec<_> = self.services.iter().filter(|s| s.enabled()).cloned().collect();
         let trouble = on.iter().filter(|s| matches!(s.common().health().0, Health::Error | Health::Attention)).count();
-        let subtitle = match (on.len(), trouble) {
-            (0, _) => "No service is on yet. Turn on the ones you use.".to_string(),
-            (n, 0) => format!("{n} of {} services on · all good", self.services.len()),
-            (n, 1) => format!("{n} of {} services on · 1 needs a look", self.services.len()),
-            (n, t) => format!("{n} of {} services on · {t} need a look", self.services.len()),
+        let total = self.services.len();
+        let subtitle = if is_de() {
+            match (on.len(), trouble) {
+                (0, _) => "Noch kein Dienst aktiviert. Schalte die Dienste ein, die du nutzt.".to_string(),
+                (n, 0) => format!("{n} von {total} Diensten aktiv · alles gut"),
+                (n, 1) => format!("{n} von {total} Diensten aktiv · 1 braucht Beachtung"),
+                (n, t) => format!("{n} von {total} Diensten aktiv · {t} brauchen Beachtung"),
+            }
+        } else {
+            match (on.len(), trouble) {
+                (0, _) => "No service is on yet. Turn on the ones you use.".to_string(),
+                (n, 0) => format!("{n} of {total} services on · all good"),
+                (n, 1) => format!("{n} of {total} services on · 1 needs a look"),
+                (n, t) => format!("{n} of {total} services on · {t} need a look"),
+            }
         };
         let can_upload_all = self.services.iter().any(|s| s.enabled() && s.in_upload_all() && !s.common().is_busy());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                self.page_header(ui, "Overview", &subtitle);
+                self.page_header(ui, tr("Overview", "Übersicht"), &subtitle);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !on.is_empty()
                     && ui
-                        .add_enabled(can_upload_all, egui::Button::new(ib(icon::SYNC, "Sync all")))
-                        .on_hover_text("Run upload/sync for all enabled services")
+                        .add_enabled(can_upload_all, egui::Button::new(ib(icon::SYNC, tr("Sync all", "Alle synchronisieren"))))
+                        .on_hover_text(tr(
+                            "Run upload/sync for all enabled services",
+                            "Upload/Sync für alle aktiven Dienste starten",
+                        ))
                         .clicked()
                 {
                     for s in self.services.iter().filter(|s| s.enabled() && s.in_upload_all() && !s.common().is_busy()) {
@@ -851,7 +925,16 @@ impl App {
         self.update_banner(ui);
         if wow_running_cached() {
             ui.add_space(6.0);
-            hint(ui, &ib(icon::INFO, "WoW is running. Uploads that need the game closed wait until you quit."));
+            hint(
+                ui,
+                &ib(
+                    icon::INFO,
+                    tr(
+                        "WoW is running. Uploads that need the game closed wait until you quit.",
+                        "WoW läuft gerade. Uploads, die das geschlossene Spiel brauchen, warten bis du beendest.",
+                    ),
+                ),
+            );
         }
         ui.add_space(10.0);
         let active: Vec<(usize, Arc<dyn Service>)> = self
@@ -874,11 +957,85 @@ impl App {
         if !off.is_empty() {
             if !active.is_empty() {
                 ui.add_space(12.0);
-                ui.label(RichText::new("TURNED OFF").small().strong().color(MUTED));
+                ui.label(RichText::new(tr("TURNED OFF", "AUSGESCHALTET")).small().strong().color(MUTED));
                 ui.add_space(6.0);
             }
             self.overview_grid(ui, &off);
         }
+    }
+
+    fn whats_new(&mut self, ui: &mut egui::Ui) {
+        self.page_header(
+            ui,
+            tr("What's new", "Was ist neu"),
+            tr(
+                "Highlights of what changed for you in Hearthlink.",
+                "Die wichtigsten Neuerungen und Verbesserungen in Hearthlink.",
+            ),
+        );
+        if let Some((latest, earlier)) = crate::whats_new::RELEASES.split_first() {
+            section_with(
+                ui,
+                &format!("v{}", latest.version),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(ACCENT.gamma_multiply(0.16))
+                        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(255))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(latest.date).small().color(ACCENT));
+                        });
+                },
+                |ui| {
+                    ui.label(RichText::new(latest.summary()).color(Color32::from_gray(230)));
+                    ui.add_space(6.0);
+                    for item in latest.items() {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new("•").strong().color(ACCENT));
+                            ui.add(egui::Label::new(RichText::new(*item).color(Color32::from_gray(215))).wrap());
+                        });
+                        ui.add_space(2.0);
+                    }
+                },
+            );
+            if !earlier.is_empty() {
+                ui.add_space(12.0);
+                ui.label(RichText::new(tr("EARLIER VERSIONS", "FRÜHERE VERSIONEN")).small().strong().color(MUTED));
+                for entry in earlier {
+                    ui.add_space(8.0);
+                    card_frame().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let header = format!("v{}  ·  {}  ·  {}", entry.version, entry.date, entry.summary());
+                        egui::CollapsingHeader::new(RichText::new(header).strong().color(Color32::from_gray(210)))
+                            .id_salt(("wn", entry.version))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                for item in entry.items() {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(RichText::new("•").color(MUTED));
+                                        ui.add(egui::Label::new(RichText::new(*item).color(Color32::from_gray(205))).wrap());
+                                    });
+                                }
+                            });
+                    });
+                }
+            }
+        }
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to(
+                ib(icon::EXTERNAL, tr("Full changelog on GitHub", "Vollständiges Changelog auf GitHub")),
+                format!("https://github.com/{}/blob/main/CHANGELOG.md", core::REPO),
+            );
+            ui.hyperlink_to(
+                ib(icon::EXTERNAL, tr("All releases", "Alle Releases")),
+                format!("https://github.com/{}/releases", core::REPO),
+            );
+        });
     }
 
     fn service_page(&mut self, ui: &mut egui::Ui, i: usize) {
@@ -895,12 +1052,12 @@ impl App {
                 if toggle(ui, &mut on).changed() {
                     s.set_enabled(on);
                 }
-                ui.label(RichText::new(if on { "On" } else { "Off" }).color(MUTED));
+                ui.label(RichText::new(if on { tr("On", "An") } else { tr("Off", "Aus") }).color(MUTED));
             });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(m.tagline).color(MUTED));
-            ui.hyperlink_to(ib(icon::EXTERNAL, "Website"), m.website);
+            ui.label(RichText::new(m.tagline()).color(MUTED));
+            ui.hyperlink_to(ib(icon::EXTERNAL, tr("Website", "Website")), m.website);
         });
         let (h, text) = s.common().health();
         let busy = s.common().is_busy();
@@ -908,7 +1065,10 @@ impl App {
         pill(ui, if s.enabled() { h } else { Health::Off }, &text, busy);
         if !s.enabled() {
             ui.add_space(10.0);
-            ui.label(RichText::new("Turned off. Use the switch at the top right to turn it on.").color(MUTED));
+            ui.label(RichText::new(tr(
+                "Turned off. Use the switch at the top right to turn it on.",
+                "Ausgeschaltet. Schalte den Dienst oben rechts wieder ein.",
+            )).color(MUTED));
             return;
         }
         if h == Health::Error && !busy {
@@ -917,8 +1077,8 @@ impl App {
                 .last_error()
                 .unwrap_or_else(|| text.replace(" (see Activity)", ""));
             ui.add_space(8.0);
-            callout(ui, Health::Error, "Something went wrong", &err_msg, |ui| {
-                if ui.small_button(ib(icon::SYNC, "Retry")).clicked() {
+            callout(ui, Health::Error, tr("Something went wrong", "Etwas ist schiefgelaufen"), &err_msg, |ui| {
+                if ui.small_button(ib(icon::SYNC, tr("Retry", "Erneut versuchen"))).clicked() {
                     if s.in_upload_all() {
                         s.upload_now();
                     } else {
@@ -929,8 +1089,8 @@ impl App {
         }
         if let Some(reload_msg) = s.common().reload_hint() {
             ui.add_space(8.0);
-            callout(ui, Health::Idle, "In-game reload needed", &reload_msg, |ui| {
-                if ui.small_button(ib(icon::CHECK, "Got it")).clicked() {
+            callout(ui, Health::Idle, tr("In-game reload needed", "Reload im Spiel nötig"), &reload_msg, |ui| {
+                if ui.small_button(ib(icon::CHECK, tr("Got it", "Verstanden"))).clicked() {
                     s.common().clear_reload_hint();
                 }
             });
@@ -944,12 +1104,12 @@ impl App {
         let mut next_issues_only = issues_only;
         section_with(
             ui,
-            "Activity",
+            tr("Activity", "Aktivität"),
             |ui| {
-                if ui.small_button(icon::TRASH).on_hover_text("Clear the list").clicked() {
+                if ui.small_button(icon::TRASH).on_hover_text(tr("Clear the list", "Liste leeren")).clicked() {
                     common.log.lock().unwrap().clear();
                 }
-                if ui.small_button(icon::COPY).on_hover_text("Copy the activity log").clicked() {
+                if ui.small_button(icon::COPY).on_hover_text(tr("Copy the activity log", "Aktivitätsverlauf kopieren")).clicked() {
                     let text = common
                         .log
                         .lock()
@@ -960,12 +1120,13 @@ impl App {
                         .collect::<Vec<_>>()
                         .join("\n");
                     ui.ctx().copy_text(format!("{} {}\n{text}\n", m.name, env!("CARGO_PKG_VERSION")));
-                    common.info("Activity log copied to the clipboard.");
+                    common.info(tr("Activity log copied to the clipboard.", "Aktivitätsverlauf in die Zwischenablage kopiert."));
                 }
+                let filter_word = tr("Issues", "Probleme");
                 let filter_label = if issue_count > 0 {
-                    format!("{}  Issues ({issue_count})", icon::WARNING)
+                    format!("{}  {filter_word} ({issue_count})", icon::WARNING)
                 } else {
-                    "Issues".to_string()
+                    filter_word.to_string()
                 };
                 let mut fb = egui::Button::new(if issues_only {
                     RichText::new(filter_label).color(ACCENT_TEXT).strong()
@@ -978,7 +1139,7 @@ impl App {
                 if issues_only {
                     fb = fb.fill(ACCENT).stroke(Stroke::NONE);
                 }
-                if ui.add(fb).on_hover_text("Show warnings and errors only").clicked() {
+                if ui.add(fb).on_hover_text(tr("Show warnings and errors only", "Nur Warnungen und Fehler anzeigen")).clicked() {
                     next_issues_only = !issues_only;
                 }
             },
@@ -989,7 +1150,11 @@ impl App {
                     .take(200)
                     .collect();
                 if shown.is_empty() {
-                    let empty_msg = if issues_only { "No warnings or errors." } else { "Nothing yet." };
+                    let empty_msg = if issues_only {
+                        tr("No warnings or errors.", "Keine Warnungen oder Fehler.")
+                    } else {
+                        tr("Nothing yet.", "Noch nichts passiert.")
+                    };
                     ui.label(RichText::new(empty_msg).color(MUTED));
                 }
                 egui::ScrollArea::vertical().max_height(220.0).id_salt(m.id).auto_shrink([false, true]).show(ui, |ui| {
@@ -1036,30 +1201,50 @@ impl App {
         let busy = self.updates.is_busy();
         let pending = matches!(status, Status::Ready(_) | Status::InstallerOpened(_));
         let newer = self.updates.newer();
-        section(ui, "Hearthlink updates", |ui| {
+        section(ui, tr("Hearthlink updates", "Hearthlink-Updates"), |ui| {
             if let Some(release) = &newer {
-                ui.label(RichText::new(format!("Hearthlink {} is available", release.version)).strong().color(ACCENT));
+                let title = if is_de() {
+                    format!("Hearthlink {} ist verfügbar", release.version)
+                } else {
+                    format!("Hearthlink {} is available", release.version)
+                };
+                ui.label(RichText::new(title).strong().color(ACCENT));
                 hint(ui, crate::update::how_to_update());
                 if !release.notes.trim().is_empty() {
-                    ui.collapsing("What's new", |ui| { ui.label(release.notes.trim()); });
+                    ui.collapsing(tr("What's new", "Was ist neu"), |ui| { ui.label(release.notes.trim()); });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, !busy && !pending, icon::DOWNLOAD, "Install update").clicked() {
+                    if primary(ui, !busy && !pending, icon::DOWNLOAD, tr("Install update", "Update installieren")).clicked() {
                         self.updates.install_now(self.env.clone());
                     }
-                    ui.hyperlink_to(ib(icon::EXTERNAL, "Release page"), release.url());
+                    ui.hyperlink_to(ib(icon::EXTERNAL, tr("Release page", "Release-Seite")), release.url());
                 });
             }
             match &status {
-                Status::Checking => { ui.horizontal(|ui| { ui.spinner(); ui.label("Checking for updates…"); }); }
+                Status::Checking => { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Checking for updates…", "Suche nach Updates…")); }); }
                 Status::Working(message) => { ui.horizontal_wrapped(|ui| { ui.spinner(); ui.label(message); }); }
                 Status::Error(message) => { ui.colored_label(health_color(Health::Error), message); }
                 Status::InstallerOpened(message) => { ui.label(message); }
                 Status::Ready(restart) => {
-                    ui.colored_label(health_color(Health::Ok), "Update installed. Restart Hearthlink to use it.");
-                    if let Some(backup) = &restart.backup { hint(ui, &format!("Previous version kept at {}", backup.display())); }
+                    ui.colored_label(
+                        health_color(Health::Ok),
+                        tr("Update installed. Restart Hearthlink to use it.", "Update installiert. Starte Hearthlink neu, um es zu nutzen."),
+                    );
+                    if let Some(backup) = &restart.backup {
+                        hint(
+                            ui,
+                            &if is_de() {
+                                format!("Vorherige Version gesichert unter {}", backup.display())
+                            } else {
+                                format!("Previous version kept at {}", backup.display())
+                            },
+                        );
+                    }
                     let uploading = self.services.iter().any(|s| s.common().is_busy());
-                    if primary(ui, !uploading, icon::SYNC, "Restart Hearthlink").on_hover_text("Waits until running uploads finish").clicked() {
+                    if primary(ui, !uploading, icon::SYNC, tr("Restart Hearthlink", "Hearthlink neu starten"))
+                        .on_hover_text(tr("Waits until running uploads finish", "Wartet, bis laufende Uploads abgeschlossen sind"))
+                        .clicked()
+                    {
                         match self.updates.restart() {
                             Ok(()) => { self.quit.store(true, Ordering::SeqCst); ui.ctx().request_repaint(); }
                             Err(e) => { *self.updates.status.lock().unwrap() = Status::Error(e.to_string()); }
@@ -1073,16 +1258,27 @@ impl App {
                     let checked = *self.updates.checked_at.lock().unwrap();
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     if checked > 0 {
-                        ui.label(RichText::new(format!("· up to date, checked {}", core::ago(checked))).color(MUTED));
+                        let status_text = if is_de() {
+                            format!("· aktuell, geprüft {}", core::ago(checked))
+                        } else {
+                            format!("· up to date, checked {}", core::ago(checked))
+                        };
+                        ui.label(RichText::new(status_text).color(MUTED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!busy && !pending, egui::Button::new(ib(icon::SYNC, "Check now"))).clicked() {
+                        if ui.add_enabled(!busy && !pending, egui::Button::new(ib(icon::SYNC, tr("Check now", "Jetzt prüfen")))).clicked() {
                             self.updates.check_now(self.env.clone());
                         }
                     });
                 });
             }
-            hint(ui, "Hearthlink checks on its own and installs only when you click. Settings and logins are kept.");
+            hint(
+                ui,
+                tr(
+                    "Hearthlink checks on its own and installs only when you click. Settings and logins are kept.",
+                    "Hearthlink prüft selbstständig und installiert nur auf Klick. Einstellungen und Anmeldungen bleiben erhalten.",
+                ),
+            );
         });
     }
 
@@ -1101,28 +1297,43 @@ impl App {
         let dismissed = self.env.config.read().unwrap().dismissed_upstream.get(m.id).cloned();
         ui.add_space(8.0);
         if dismissed.as_deref() == Some(latest.as_str()) {
+            let line = if is_de() {
+                format!("Folgt {} {} · {latest} ist verfügbar", m.upstream_app, m.ported_version)
+            } else {
+                format!("Follows {} {} · {latest} is out", m.upstream_app, m.ported_version)
+            };
             ui.horizontal_wrapped(|ui| {
-                hint(ui, &ib(icon::INFO, &format!("Follows {} {} · {latest} is out", m.upstream_app, m.ported_version)));
-                ui.hyperlink_to(RichText::new("What changed").small(), m.upstream_url);
+                hint(ui, &ib(icon::INFO, &line));
+                ui.hyperlink_to(RichText::new(tr("What changed", "Änderungen")).small(), m.upstream_url);
             });
             return;
         }
+        let title = if is_de() {
+            format!("{} {latest} ist verfügbar", m.upstream_app)
+        } else {
+            format!("{} {latest} is out", m.upstream_app)
+        };
+        let body = if is_de() {
+            format!("Hearthlink folgt {}. Falls sich etwas geändert hat, ist es hier evtl. noch nicht enthalten.", m.ported_version)
+        } else {
+            format!("Hearthlink follows {}. If something changed, it may not be in here yet.", m.ported_version)
+        };
         callout(
             ui,
             Health::Attention,
-            &format!("{} {latest} is out", m.upstream_app),
-            &format!("Hearthlink follows {}. If something changed, it may not be in here yet.", m.ported_version),
+            &title,
+            &body,
             |ui| {
-                if ui.small_button(ib(icon::CHECK, "Got it")).clicked() {
+                if ui.small_button(ib(icon::CHECK, tr("Got it", "Verstanden"))).clicked() {
                     self.env.config.write().unwrap().dismissed_upstream.insert(m.id.to_string(), latest.clone());
                     self.env.save();
                 }
-                ui.hyperlink_to(ib(icon::EXTERNAL, "Official app"), m.upstream_url);
-                ui.hyperlink_to(ib(icon::EXTERNAL, "Hearthlink releases"), "https://github.com/KushGene/hearthlink-linux/releases");
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("Official app", "Offizielle App")), m.upstream_url);
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("Hearthlink releases", "Hearthlink-Releases")), "https://github.com/KushGene/hearthlink-linux/releases");
             },
         );
         if let Some(n) = &up.notes {
-            ui.collapsing("What's new upstream", |ui| {
+            ui.collapsing(tr("What's new upstream", "Änderungen im Original"), |ui| {
                 ui.label(n);
             });
         }
@@ -1156,18 +1367,24 @@ impl App {
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         self.disk_info(ui.ctx());
-        self.page_header(ui, "Settings", "");
+        self.page_header(ui, tr("Settings", "Einstellungen"), "");
         let first = !self.env.config.read().unwrap().first_run_done;
         if first {
             ui.add_space(8.0);
             callout(
                 ui,
                 Health::Attention,
-                "Welcome to Hearthlink",
-                "Check your World of Warcraft folder below, then turn on the services you use.",
+                tr("Welcome to Hearthlink", "Willkommen bei Hearthlink"),
+                tr(
+                    "Check your World of Warcraft folder below, then turn on the services you use.",
+                    "Prüfe unten deinen World-of-Warcraft-Ordner und schalte die Dienste ein, die du nutzt.",
+                ),
                 |ui| {
-                    if primary(ui, true, icon::CHECK, "Done, go to the overview").clicked() {
-                        self.env.config.write().unwrap().first_run_done = true;
+                    if primary(ui, true, icon::CHECK, tr("Done, go to the overview", "Fertig, zur Übersicht")).clicked() {
+                        let mut cfg = self.env.config.write().unwrap();
+                        cfg.first_run_done = true;
+                        cfg.last_seen_changelog = Some(env!("CARGO_PKG_VERSION").to_string());
+                        drop(cfg);
                         self.env.save();
                         self.page = Page::Overview;
                     }
@@ -1183,13 +1400,18 @@ impl App {
                     use_root = Some(root);
                 }
                 None => {
-                    self.root_error = Some(format!("No World of Warcraft game folders found in {}", shorten_home(&picked.display().to_string())));
+                    let short = shorten_home(&picked.display().to_string());
+                    self.root_error = Some(if is_de() {
+                        format!("Keine World-of-Warcraft-Spielordner in {short} gefunden.")
+                    } else {
+                        format!("No World of Warcraft game folders found in {short}.")
+                    });
                 }
             }
         }
         let current_root = self.env.wow_root();
         let picking = self.picking_folder.load(Ordering::SeqCst);
-        section(ui, "World of Warcraft folder", |ui| {
+        section(ui, tr("World of Warcraft folder", "World-of-Warcraft-Ordner"), |ui| {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.root_text)
                     .desired_width(ui.available_width())
@@ -1206,9 +1428,9 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let apply_clicked = if dirty {
-                    primary(ui, true, icon::CHECK, "Use this folder").clicked()
+                    primary(ui, true, icon::CHECK, tr("Use this folder", "Ordner verwenden")).clicked()
                 } else {
-                    ui.add_enabled(false, egui::Button::new(ib(icon::CHECK, "Saved"))).clicked()
+                    ui.add_enabled(false, egui::Button::new(ib(icon::CHECK, tr("Saved", "Gespeichert")))).clicked()
                 };
                 if (apply_clicked || submitted) && !trimmed.is_empty() {
                     match crate::core::wow::normalize_root(Path::new(&trimmed)) {
@@ -1217,18 +1439,30 @@ impl App {
                             use_root = Some(root);
                         }
                         None => {
-                            self.root_error = Some("No World of Warcraft game folders found in that path.".to_string());
+                            self.root_error = Some(
+                                tr(
+                                    "No World of Warcraft game folders found in that path.",
+                                    "Keine World-of-Warcraft-Spielordner in diesem Pfad gefunden.",
+                                )
+                                .to_string(),
+                            );
                         }
                     }
                 }
-                if ui.add_enabled(!picking, egui::Button::new(ib(icon::FOLDER, if picking { "Picking…" } else { "Browse…" }))).clicked() {
+                let browse_label = if picking {
+                    tr("Picking…", "Wähle…")
+                } else {
+                    tr("Browse…", "Durchsuchen…")
+                };
+                if ui.add_enabled(!picking, egui::Button::new(ib(icon::FOLDER, browse_label))).clicked() {
                     self.picking_folder.store(true, Ordering::SeqCst);
                     let initial = current_root.clone();
                     let out = self.picked_folder.clone();
                     let flag = self.picking_folder.clone();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
-                        if let Some(p) = core::dialog::pick_folder("Select World of Warcraft folder", initial.as_deref()) {
+                        let title = tr("Select World of Warcraft folder", "World-of-Warcraft-Ordner wählen");
+                        if let Some(p) = core::dialog::pick_folder(title, initial.as_deref()) {
                             *out.lock().unwrap() = Some(p);
                         }
                         flag.store(false, Ordering::SeqCst);
@@ -1243,7 +1477,7 @@ impl App {
             let d = self.disk.lock().unwrap();
             if !d.found.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Found on this PC").small().strong().color(MUTED));
+                ui.label(RichText::new(tr("Found on this PC", "Auf diesem PC gefunden")).small().strong().color(MUTED));
                 for f in &d.found {
                     let is_active = current_root.as_ref() == Some(f);
                     ui.horizontal(|ui| {
@@ -1255,9 +1489,9 @@ impl App {
                                 .corner_radius(6.0)
                                 .inner_margin(Margin::symmetric(8, 2))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(ib(icon::CHECK, "Active")).small().color(c));
+                                    ui.label(RichText::new(ib(icon::CHECK, tr("Active", "Aktiv"))).small().color(c));
                                 });
-                        } else if ui.small_button("Use").clicked() {
+                        } else if ui.small_button(tr("Use", "Wählen")).clicked() {
                             self.root_error = None;
                             use_root = Some(f.clone());
                         }
@@ -1270,13 +1504,16 @@ impl App {
             if d.at == 0 {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Looking at the game folders…").color(MUTED));
+                    ui.label(RichText::new(tr("Looking at the game folders…", "Prüfe Spielordner…")).color(MUTED));
                 });
             } else if d.games.is_empty() {
-                ui.colored_label(health_color(Health::Error), ib(icon::WARNING, "No game folders found here yet."));
+                ui.colored_label(
+                    health_color(Health::Error),
+                    ib(icon::WARNING, tr("No game folders found here yet.", "Hier wurden noch keine Spielordner gefunden.")),
+                );
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Games").small().strong().color(MUTED));
+                    ui.label(RichText::new(tr("Games", "Spiele")).small().strong().color(MUTED));
                     for (name, v, path) in &d.games {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(0x24, 0x27, 0x2D))
@@ -1301,7 +1538,7 @@ impl App {
                 s.common().wake();
             }
         }
-        section(ui, "Services", |ui| {
+        section(ui, tr("Services", "Dienste"), |ui| {
             let count = self.services.len();
             for (idx, s) in self.services.iter().enumerate() {
                 let mut on = s.enabled();
@@ -1314,7 +1551,7 @@ impl App {
                     ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(RichText::new(s.meta().name).strong().color(Color32::WHITE));
-                        ui.add(egui::Label::new(RichText::new(s.meta().tagline).small().color(MUTED)).wrap());
+                        ui.add(egui::Label::new(RichText::new(s.meta().tagline()).small().color(MUTED)).wrap());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toggle(ui, &mut on).changed() {
@@ -1333,25 +1570,57 @@ impl App {
                 }
             }
         });
-        section(ui, "Tray and startup", |ui| {
+        section(ui, tr("Language", "Sprache"), |ui| {
+            let mut lang_pref = self.env.config.read().unwrap().language;
+            let options: Vec<_> = core::i18n::LangPref::ALL.iter().map(|l| (*l, l.label())).collect();
+            if segmented(ui, &mut lang_pref, &options) {
+                self.env.config.write().unwrap().language = lang_pref;
+                self.env.save();
+                core::i18n::set_pref(lang_pref);
+                for s in &self.services {
+                    s.common().wake();
+                }
+            }
+            hint(ui, lang_pref.hint());
+        });
+        section(ui, tr("Tray and startup", "Tray und Autostart"), |ui| {
             let mut cfg = self.env.config.read().unwrap().clone();
             let mut autostart = crate::autostart::enabled();
-            if ui.checkbox(&mut autostart, "Start with my desktop").on_hover_text("Starts hidden in the tray when you log in.").changed() {
+            if ui
+                .checkbox(&mut autostart, tr("Start with my desktop", "Beim Systemstart öffnen"))
+                .on_hover_text(tr("Starts hidden in the tray when you log in.", "Startet beim Anmelden versteckt im Tray."))
+                .changed()
+            {
                 crate::autostart::set(autostart);
             }
-            if ui.checkbox(&mut cfg.close_to_tray, "Keep running in the tray when I close the window").changed() {
+            if ui
+                .checkbox(&mut cfg.close_to_tray, tr("Keep running in the tray when I close the window", "Beim Schließen im Tray weiterlaufen"))
+                .changed()
+            {
                 self.env.config.write().unwrap().close_to_tray = cfg.close_to_tray;
                 self.env.save();
             }
             if cfg.close_to_tray && !self.tray {
-                hint(ui, "No tray found on this desktop, so closing only minimizes the window. GNOME needs the AppIndicator extension.");
+                hint(
+                    ui,
+                    tr(
+                        "No tray found on this desktop, so closing only minimizes the window. GNOME needs the AppIndicator extension.",
+                        "Kein Tray gefunden, daher wird das Fenster nur minimiert. GNOME benötigt die AppIndicator-Erweiterung.",
+                    ),
+                );
             } else if cfg.close_to_tray && self.wayland {
-                hint(ui, "On Wayland the window is minimized instead of hidden.");
+                hint(ui, tr("On Wayland the window is minimized instead of hidden.", "Unter Wayland wird das Fenster minimiert statt versteckt."));
             } else if !cfg.close_to_tray {
-                hint(ui, "Closing the window quits Hearthlink and stops all uploads.");
+                hint(
+                    ui,
+                    tr(
+                        "Closing the window quits Hearthlink and stops all uploads.",
+                        "Schließen des Fensters beendet Hearthlink und stoppt alle Uploads.",
+                    ),
+                );
             }
         });
-        section(ui, "Notifications", |ui| {
+        section(ui, tr("Notifications", "Benachrichtigungen"), |ui| {
             let mut level = self.env.notify_level();
             let options: Vec<_> = core::Notify::ALL.iter().map(|n| (*n, n.label())).collect();
             if segmented(ui, &mut level, &options) {
@@ -1361,28 +1630,38 @@ impl App {
             hint(ui, level.hint());
         });
         self.updates_ui(ui);
-        section(ui, "About", |ui| {
+        section(ui, tr("About", "Über"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(ib(icon::FOLDER, "Settings folder")).clicked() {
+                if ui.button(ib(icon::FOLDER, tr("Settings folder", "Einstellungsordner"))).clicked() {
                     let _ = open::that(crate::core::store::config_dir());
                 }
-                ui.hyperlink_to(ib(icon::EXTERNAL, "Source and help"), format!("https://github.com/{}", core::REPO));
-                if ui.button(ib(icon::POWER, "Quit Hearthlink")).clicked() {
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("Source and help", "Quellcode & Hilfe")), format!("https://github.com/{}", core::REPO));
+                if ui.button(ib(icon::POWER, tr("Quit Hearthlink", "Hearthlink beenden"))).clicked() {
                     self.quit.store(true, Ordering::SeqCst);
                 }
             });
             hint(
                 ui,
-                &format!(
-                    "Hearthlink {} · not made by or affiliated with ForeverDB, ForeverWowCraft, TradeSkillMaster, Wowhead, WowUtils or wowaudit.",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                &if is_de() {
+                    format!(
+                        "Hearthlink {} · nicht erstellt von oder verbunden mit ForeverDB, ForeverWowCraft, TradeSkillMaster, Wowhead, WowUtils oder wowaudit.",
+                        env!("CARGO_PKG_VERSION")
+                    )
+                } else {
+                    format!(
+                        "Hearthlink {} · not made by or affiliated with ForeverDB, ForeverWowCraft, TradeSkillMaster, Wowhead, WowUtils or wowaudit.",
+                        env!("CARGO_PKG_VERSION")
+                    )
+                },
             );
         });
         if first {
             ui.add_space(10.0);
-            if primary(ui, true, icon::CHECK, "Done, go to the overview").clicked() {
-                self.env.config.write().unwrap().first_run_done = true;
+            if primary(ui, true, icon::CHECK, tr("Done, go to the overview", "Fertig, zur Übersicht")).clicked() {
+                let mut cfg = self.env.config.write().unwrap();
+                cfg.first_run_done = true;
+                cfg.last_seen_changelog = Some(env!("CARGO_PKG_VERSION").to_string());
+                drop(cfg);
                 self.env.save();
                 self.page = Page::Overview;
             }
@@ -1443,6 +1722,10 @@ impl eframe::App for App {
         if let Some(id) = self.env.goto.lock().unwrap().take() {
             match id.as_str() {
                 "overview" => self.page = Page::Overview,
+                "whats-new" => {
+                    self.page = Page::WhatsNew;
+                    self.mark_whats_new_seen();
+                }
                 "settings" => self.page = Page::Settings,
                 id => {
                     if let Some(i) = self.services.iter().position(|s| s.meta().id == id) {
@@ -1484,6 +1767,7 @@ impl eframe::App for App {
                         match self.page {
                             Page::Overview => self.overview(ui),
                             Page::Service(i) => self.service_page(ui, i),
+                            Page::WhatsNew => self.whats_new(ui),
                             Page::Settings => self.settings(ui),
                         }
                         ui.add_space(20.0);

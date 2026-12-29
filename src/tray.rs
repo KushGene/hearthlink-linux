@@ -1,6 +1,7 @@
 //! The tray icon (StatusNotifierItem: KDE Plasma, GNOME with the AppIndicator extension,
 //! most other desktops).
 
+use crate::core::i18n::{is_de, tr};
 use crate::core::{Env, Health, Notify};
 use crate::services::Service;
 use ksni::blocking::TrayMethods;
@@ -85,10 +86,14 @@ impl ksni::Tray for Tray {
             .map(|s| format!("{}: {}", s.meta().name, short(&s.summary(), 48)))
             .collect();
         if lines.is_empty() {
-            lines.push("No service is turned on".into());
+            lines.push(tr("No service is turned on", "Kein Dienst ist aktiviert").into());
         }
         if let Some(r) = self.updates.newer() {
-            lines.push(format!("Hearthlink {} is available", r.version));
+            lines.push(if is_de() {
+                format!("Hearthlink {} ist verfügbar", r.version)
+            } else {
+                format!("Hearthlink {} is available", r.version)
+            });
         }
         ksni::ToolTip { title: crate::core::APP_NAME.into(), description: lines.join("\n"), ..Default::default() }
     }
@@ -98,7 +103,7 @@ impl ksni::Tray for Tray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         let mut items: Vec<ksni::MenuItem<Self>> = vec![StandardItem {
-            label: "Open Hearthlink".into(),
+            label: tr("Open Hearthlink", "Hearthlink öffnen").into(),
             icon_name: "window-new".into(),
             activate: Box::new(|t: &mut Self| t.open(None)),
             ..Default::default()
@@ -107,7 +112,11 @@ impl ksni::Tray for Tray {
         if let Some(r) = self.updates.newer() {
             items.push(
                 StandardItem {
-                    label: format!("Hearthlink {} is available…", r.version),
+                    label: if is_de() {
+                        format!("Hearthlink {} ist verfügbar…", r.version)
+                    } else {
+                        format!("Hearthlink {} is available…", r.version)
+                    },
                     icon_name: "system-software-update".into(),
                     activate: Box::new(|t: &mut Self| t.open(None)),
                     ..Default::default()
@@ -120,7 +129,7 @@ impl ksni::Tray for Tray {
         let any = self.services.iter().any(|s| s.enabled() && s.in_upload_all());
         items.push(
             StandardItem {
-                label: "Upload everything now".into(),
+                label: tr("Upload everything now", "Alles jetzt hochladen").into(),
                 icon_name: "go-up".into(),
                 enabled: any,
                 activate: Box::new(|t: &mut Self| {
@@ -153,7 +162,7 @@ impl ksni::Tray for Tray {
                         }
                         .into(),
                         StandardItem {
-                            label: "Show in Hearthlink".into(),
+                            label: tr("Show in Hearthlink", "In Hearthlink anzeigen").into(),
                             activate: Box::new(move |t: &mut Self| t.open(Some(id))),
                             ..Default::default()
                         }
@@ -169,7 +178,7 @@ impl ksni::Tray for Tray {
         let level = self.env.notify_level();
         items.push(
             SubMenu {
-                label: "Notifications".into(),
+                label: tr("Notifications", "Benachrichtigungen").into(),
                 icon_name: "preferences-desktop-notification".into(),
                 submenu: vec![RadioGroup {
                     selected: Notify::ALL.iter().position(|n| *n == level).unwrap_or(1),
@@ -189,7 +198,7 @@ impl ksni::Tray for Tray {
         );
         items.push(
             CheckmarkItem {
-                label: "Start with my desktop".into(),
+                label: tr("Start with my desktop", "Beim Systemstart öffnen").into(),
                 checked: crate::autostart::enabled(),
                 activate: Box::new(|_: &mut Self| crate::autostart::set(!crate::autostart::enabled())),
                 ..Default::default()
@@ -198,7 +207,7 @@ impl ksni::Tray for Tray {
         );
         items.push(
             StandardItem {
-                label: "Settings…".into(),
+                label: tr("Settings…", "Einstellungen…").into(),
                 icon_name: "preferences-system".into(),
                 activate: Box::new(|t: &mut Self| t.open(Some("settings"))),
                 ..Default::default()
@@ -208,7 +217,7 @@ impl ksni::Tray for Tray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
-                label: "Quit Hearthlink".into(),
+                label: tr("Quit Hearthlink", "Hearthlink beenden").into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|t: &mut Self| {
                     t.quit.store(true, Ordering::SeqCst);

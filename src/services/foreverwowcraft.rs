@@ -28,6 +28,7 @@ pub static META: Meta = Meta {
     id: "foreverwowcraft",
     name: "ForeverWowCraft",
     tagline: "Auction prices for foreverwowcraft.com and profession routes in game (WoW Forever)",
+    tagline_de: "Auktionspreise für foreverwowcraft.com und Berufe-Routen im Spiel (WoW Forever)",
     icon: include_bytes!("../../assets/icons/foreverwowcraft.png"),
     website: "https://foreverwowcraft.com/helper",
     upstream_app: "ForeverWowCraft Helper",
@@ -697,13 +698,32 @@ impl Inner {
             let cfg = self.cfg.lock().unwrap().clone();
             let (scanner_v, plans_v) = self.addons.lock().unwrap().clone();
             let (h, t) = if scanner_v.is_none() || plans_v.is_none() {
-                (Health::Attention, "ForeverWowCraft addon not installed".to_string())
+                (Health::Attention, core::i18n::tr("ForeverWowCraft addon not installed", "ForeverWowCraft-Addon nicht installiert").to_string())
             } else if !cfg.background {
-                (Health::Idle, "Sends only when you click Send prices now".to_string())
+                (
+                    Health::Idle,
+                    core::i18n::tr(
+                        "Sends only when you click Send prices now",
+                        "Sendet nur beim Klick auf „Preise jetzt senden“",
+                    )
+                    .to_string(),
+                )
             } else if cfg.last_sent > 0 {
-                (Health::Ok, format!("Last sent {}", core::ago(cfg.last_sent)))
+                let msg = if core::i18n::is_de() {
+                    format!("Zuletzt gesendet {}", core::ago(cfg.last_sent))
+                } else {
+                    format!("Last sent {}", core::ago(cfg.last_sent))
+                };
+                (Health::Ok, msg)
             } else {
-                (Health::Ok, "Nothing sent yet: open the auction house and click Save Prices".to_string())
+                (
+                    Health::Ok,
+                    core::i18n::tr(
+                        "Nothing sent yet: open the auction house and click Save Prices",
+                        "Noch nichts gesendet: Auktionshaus öffnen und „Save Prices“ klicken",
+                    )
+                    .to_string(),
+                )
             };
             if !c.is_busy() {
                 c.set_health(h, t);
@@ -733,11 +753,11 @@ impl Service for ForeverWowCraft {
         std::thread::spawn(move || i.worker());
     }
     fn action_label(&self) -> &'static str {
-        "Send prices"
+        core::i18n::tr("Send prices", "Preise senden")
     }
     fn card_action(&self) -> super::CardAction {
         if matches!(self.common().health().0, Health::Attention | Health::Error) {
-            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Fix setup")
+            super::CardAction::Open(crate::ui::icon::ARROW_RIGHT, core::i18n::tr("Fix setup", "Einrichten"))
         } else {
             super::CardAction::Run(self.action_icon(), self.action_label())
         }
@@ -778,41 +798,55 @@ impl Service for ForeverWowCraft {
         };
 
         use crate::ui::{ib, icon};
+        use core::i18n::{is_de, tr};
         let game = i.game();
         let (scanner_v, plans_v) = i.addons.lock().unwrap().clone();
         let addon_missing = game.is_some() && (scanner_v.is_none() || plans_v.is_none());
 
         if let Some(Err(e)) = &python {
             ui.add_space(8.0);
-            crate::ui::callout(ui, Health::Error, "Python 3 required", e, |_| {});
+            crate::ui::callout(ui, Health::Error, tr("Python 3 required", "Python 3 erforderlich"), e, |_| {});
         }
         if game.is_none() {
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "No WoW Forever folder found",
-                "Check your World of Warcraft folder in Settings so ForeverWowCraft can install its addon.",
+                tr("No WoW Forever folder found", "Kein WoW-Forever-Ordner gefunden"),
+                tr(
+                    "Check your World of Warcraft folder in Settings so ForeverWowCraft can install its addon.",
+                    "Prüfe deinen World-of-Warcraft-Ordner in den Einstellungen, damit ForeverWowCraft sein Addon installieren kann.",
+                ),
                 |ui| {
-                    if ui.small_button(ib(icon::GEAR, "Open Settings")).clicked() {
+                    if ui.small_button(ib(icon::GEAR, tr("Open Settings", "Einstellungen öffnen"))).clicked() {
                         i.env.navigate("settings");
                     }
                 },
             );
         } else if addon_missing {
-            let missing_names = match (scanner_v.is_none(), plans_v.is_none()) {
-                (true, true) => "ForeverWowCraftScanner and ForeverWowCraftPlans are",
-                (true, false) => "ForeverWowCraftScanner is",
-                _ => "ForeverWowCraftPlans is",
+            let body = if is_de() {
+                let which = match (scanner_v.is_none(), plans_v.is_none()) {
+                    (true, true) => "ForeverWowCraftScanner und ForeverWowCraftPlans sind",
+                    (true, false) => "ForeverWowCraftScanner ist",
+                    _ => "ForeverWowCraftPlans ist",
+                };
+                format!("{which} in deinem WoW-Forever-Ordner nicht installiert.")
+            } else {
+                let which = match (scanner_v.is_none(), plans_v.is_none()) {
+                    (true, true) => "ForeverWowCraftScanner and ForeverWowCraftPlans are",
+                    (true, false) => "ForeverWowCraftScanner is",
+                    _ => "ForeverWowCraftPlans is",
+                };
+                format!("{which} not installed in your WoW Forever folder.")
             };
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                "ForeverWowCraft addon missing",
-                &format!("{missing_names} not installed in your WoW Forever folder."),
+                tr("ForeverWowCraft addon missing", "ForeverWowCraft-Addon fehlt"),
+                &body,
                 |ui| {
-                    if crate::ui::primary(ui, !busy && cfg.enabled, icon::DOWNLOAD, "Install addon").clicked() {
+                    if crate::ui::primary(ui, !busy && cfg.enabled, icon::DOWNLOAD, tr("Install addon", "Addon installieren")).clicked() {
                         spawn(Box::new(|i| {
                             i.common.info("Checking GitHub for the newest helper and addon…");
                             if let Err(e) = i.update_addon() {
@@ -826,44 +860,47 @@ impl Service for ForeverWowCraft {
             );
         }
 
-        crate::ui::section(ui, "Prices and routes", |ui| {
-            let scanner_text = scanner_v.as_deref().unwrap_or("not installed");
-            let plans_text = plans_v.as_deref().unwrap_or("not installed");
+        crate::ui::section(ui, tr("Prices and routes", "Preise und Routen"), |ui| {
+            let missing_lbl = tr("not installed", "nicht installiert");
+            let scanner_text = scanner_v.as_deref().unwrap_or(missing_lbl);
+            let plans_text = plans_v.as_deref().unwrap_or(missing_lbl);
             let sender = match &cfg.name {
                 Some(n) => format!("{n}{}", cfg.trust.as_ref().map(|t| format!(" ({t})")).unwrap_or_default()),
-                None => "not registered yet".into(),
+                None => tr("not registered yet", "noch nicht registriert").into(),
             };
-            let mut sender_tip = "A random name: nothing about you or your characters is sent. \
-                 A new sender is \"public\": its prices count where they agree with what others saw."
-                .to_string();
+            let mut sender_tip = tr(
+                "A random name: nothing about you or your characters is sent. A new sender is \"public\": its prices count where they agree with what others saw.",
+                "Ein zufälliger Name: es werden keine Daten über dich oder deine Charaktere gesendet. Ein neuer Sender ist „public“: seine Preise zählen, wo sie mit anderen übereinstimmen.",
+            )
+            .to_string();
             if let Some(from) = &cfg.took_over_from {
                 sender_tip.push_str(&format!("\nTaken over from the Windows helper in {from}."));
             }
             let folder_fact = match &game {
                 Some(g) => crate::ui::FactValue::Path(g.path.clone()),
-                None => crate::ui::FactValue::Text("no WoW Forever folder found".into(), None),
+                None => crate::ui::FactValue::Text(tr("no WoW Forever folder found", "kein WoW-Forever-Ordner gefunden").into(), None),
             };
             crate::ui::facts_rich(
                 ui,
                 "fwc-status",
                 &[
-                    ("Game folder", folder_fact),
-                    ("Addons", crate::ui::FactValue::Text(format!("Scanner {scanner_text} · Plans {plans_text}"), None)),
-                    ("Sender", crate::ui::FactValue::Text(sender, Some(sender_tip))),
+                    (tr("Game folder", "Spielordner"), folder_fact),
+                    (tr("Addons", "Addons"), crate::ui::FactValue::Text(format!("Scanner {scanner_text} · Plans {plans_text}"), None)),
+                    (tr("Sender", "Sender"), crate::ui::FactValue::Text(sender, Some(sender_tip))),
                     (
-                        "Last sent",
+                        tr("Last sent", "Zuletzt gesendet"),
                         crate::ui::FactValue::Text(
-                            if cfg.last_sent > 0 { core::ago(cfg.last_sent) } else { "nothing yet".into() },
+                            if cfg.last_sent > 0 { core::ago(cfg.last_sent) } else { tr("nothing yet", "noch nichts").into() },
                             cfg.last_sent_text.clone(),
                         ),
                     ),
-                    ("Routes", crate::ui::FactValue::Text(cfg.routes.as_deref().map(routes_lines).unwrap_or_else(|| "–".into()), None)),
+                    (tr("Routes", "Routen"), crate::ui::FactValue::Text(cfg.routes.as_deref().map(routes_lines).unwrap_or_else(|| "–".into()), None)),
                 ],
             );
             let folders = i.folders.lock().unwrap().clone();
             if folders.len() > 1 {
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("Use:");
+                    ui.weak(tr("Use:", "Nutzen:"));
                     for f in folders {
                         let on = game.as_ref().is_some_and(|g| g.path == f.path);
                         if ui.add_enabled(!on, egui::Button::new(f.display_name()).small()).on_hover_text(f.path.display().to_string()).clicked() {
@@ -877,17 +914,17 @@ impl Service for ForeverWowCraft {
             ui.add_space(10.0);
             let can = !busy && ready && game.is_some() && cfg.enabled;
             ui.horizontal_wrapped(|ui| {
-                if crate::ui::primary(ui, can, icon::UPLOAD, "Send prices now").clicked() {
+                if crate::ui::primary(ui, can, icon::UPLOAD, tr("Send prices now", "Preise jetzt senden")).clicked() {
                     self.upload_now();
                 }
-                if ui.add_enabled(can, egui::Button::new(ib(icon::SYNC, "Fetch routes"))).clicked() {
+                if ui.add_enabled(can, egui::Button::new(ib(icon::SYNC, tr("Fetch routes", "Routen abrufen")))).clicked() {
                     spawn(Box::new(|i| {
                         if let Err(e) = i.run(&["plans", "--again"], true) {
                             i.common.warn(format!("routes not fetched: {e}"));
                         }
                     }));
                 }
-                if ui.add_enabled(!busy && game.is_some() && cfg.enabled, egui::Button::new(ib(icon::DOWNLOAD, "Update addon"))).clicked() {
+                if ui.add_enabled(!busy && game.is_some() && cfg.enabled, egui::Button::new(ib(icon::DOWNLOAD, tr("Update addon", "Addon aktualisieren")))).clicked() {
                     spawn(Box::new(|i| {
                         i.common.info("Checking GitHub for the newest helper and addon…");
                         if let Err(e) = i.update_addon() {
@@ -901,15 +938,24 @@ impl Service for ForeverWowCraft {
             ui.add_space(4.0);
             let mut bg = cfg.background;
             if ui
-                .checkbox(&mut bg, "Send prices automatically after each Save")
-                .on_hover_text("Also keeps your routes current. Runs while Hearthlink runs.")
+                .checkbox(&mut bg, tr("Send prices automatically after each Save", "Preise nach jedem Save automatisch senden"))
+                .on_hover_text(tr(
+                    "Also keeps your routes current. Runs while Hearthlink runs.",
+                    "Hält auch deine Routen aktuell. Läuft, solange Hearthlink geöffnet ist.",
+                ))
                 .changed()
             {
                 i.cfg.lock().unwrap().background = bg;
                 i.save();
                 i.common.wake();
             }
-            crate::ui::hint(ui, "In game: open the auction house and click Save Prices. /fwc shows your routes.");
+            crate::ui::hint(
+                ui,
+                tr(
+                    "In game: open the auction house and click Save Prices. /fwc shows your routes.",
+                    "Im Spiel: Auktionshaus öffnen und „Save Prices“ klicken. /fwc zeigt deine Routen.",
+                ),
+            );
         });
 
         crate::ui::details(ui, "fwc-details", |ui| {
@@ -924,7 +970,7 @@ impl Service for ForeverWowCraft {
                         }
                     }
                     None => {
-                        ui.label("The official helper isn't installed yet.");
+                        ui.label(tr("The official helper isn't installed yet.", "Der offizielle Helper ist noch nicht installiert."));
                     }
                 }
                 if let Some(Ok(v)) = &python {
@@ -932,7 +978,11 @@ impl Service for ForeverWowCraft {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                let label = if version.is_some() { "Reinstall" } else { "Install it" };
+                let label = if version.is_some() {
+                    tr("Reinstall", "Neu installieren")
+                } else {
+                    tr("Install it", "Installieren")
+                };
                 if ui.add_enabled(!busy && cfg.enabled, egui::Button::new(ib(icon::DOWNLOAD, label))).clicked() {
                     spawn(Box::new(|i| {
                         if let Err(e) = i.install() {
@@ -940,15 +990,15 @@ impl Service for ForeverWowCraft {
                         }
                     }));
                 }
-                if ui.button(ib(icon::FOLDER, "State folder")).clicked() {
+                if ui.button(ib(icon::FOLDER, tr("State folder", "Statusordner"))).clicked() {
                     let _ = open::that(state_dir());
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to(ib(icon::EXTERNAL, "What is sent"), PRIVACY_URL);
-                ui.hyperlink_to(ib(icon::EXTERNAL, "Help"), HELP_URL);
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("What is sent", "Was gesendet wird")), PRIVACY_URL);
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("Help", "Hilfe")), HELP_URL);
                 ui.hyperlink_to(ib(icon::EXTERNAL, "Discord"), DISCORD_URL);
-                ui.hyperlink_to(ib(icon::EXTERNAL, "Source"), META.upstream_url);
+                ui.hyperlink_to(ib(icon::EXTERNAL, tr("Source", "Quellcode")), META.upstream_url);
             });
         });
     }

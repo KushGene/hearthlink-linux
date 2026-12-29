@@ -14,6 +14,7 @@ pub struct Meta {
     pub id: &'static str,
     pub name: &'static str,
     pub tagline: &'static str,
+    pub tagline_de: &'static str,
     pub icon: &'static [u8],
     pub website: &'static str,
     /// The Windows app this module was reverse engineered from.
@@ -23,6 +24,12 @@ pub struct Meta {
     pub upstream_url: &'static str,
     /// The service's own Linux app does the work (nothing reverse engineered to drift).
     pub runs_official: bool,
+}
+
+impl Meta {
+    pub fn tagline(&self) -> &'static str {
+        crate::core::i18n::tr(self.tagline, self.tagline_de)
+    }
 }
 
 /// Primary button shown on an Overview service card.
@@ -50,7 +57,7 @@ pub trait Service: Send + Sync {
     fn upload_now(&self) {}
     /// What `upload_now` is called on the overview card.
     fn action_label(&self) -> &'static str {
-        "Upload now"
+        crate::core::i18n::tr("Upload now", "Jetzt hochladen")
     }
     fn action_icon(&self) -> &'static str {
         crate::ui::icon::UPLOAD
@@ -58,7 +65,7 @@ pub trait Service: Send + Sync {
     /// Overview card action (defaults to opening setup on Attention/Error).
     fn card_action(&self) -> CardAction {
         if matches!(self.common().health().0, crate::core::Health::Attention | crate::core::Health::Error) {
-            CardAction::Open(crate::ui::icon::ARROW_RIGHT, "Open setup")
+            CardAction::Open(crate::ui::icon::ARROW_RIGHT, crate::core::i18n::tr("Open setup", "Einrichten"))
         } else {
             CardAction::Run(self.action_icon(), self.action_label())
         }
@@ -115,10 +122,18 @@ pub fn watch_upstream(
             }
         }
         if let Some(v) = notify {
-            env.notify_info(
-                &format!("{} {} is out", meta.upstream_app, v),
-                &format!("Hearthlink follows {}. Newer changes may be missing.", meta.ported_version),
-            );
+            let (title, body) = if crate::core::i18n::is_de() {
+                (
+                    format!("{} {v} ist verfügbar", meta.upstream_app),
+                    format!("Hearthlink folgt {}. Neuere Änderungen fehlen möglicherweise noch.", meta.ported_version),
+                )
+            } else {
+                (
+                    format!("{} {v} is out", meta.upstream_app),
+                    format!("Hearthlink follows {}. Newer changes may be missing.", meta.ported_version),
+                )
+            };
+            env.notify_info(&title, &body);
         }
         common.repaint();
         std::thread::sleep(std::time::Duration::from_secs(6 * 3600));

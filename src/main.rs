@@ -4,6 +4,7 @@ mod services;
 mod tray;
 mod ui;
 mod update;
+mod whats_new;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

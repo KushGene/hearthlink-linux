@@ -103,7 +103,12 @@ impl Updates {
                 if let Some(r) = self.newer() {
                     let told = env.config.read().unwrap().notified_app_version.clone();
                     if told.as_deref() != Some(&r.version) {
-                        env.notify(&format!("Hearthlink {} is available", r.version), "Open Hearthlink to install the update.");
+                        let (title, body) = if core::i18n::is_de() {
+                            (format!("Hearthlink {} ist verfügbar", r.version), "Öffne Hearthlink, um das Update zu installieren.")
+                        } else {
+                            (format!("Hearthlink {} is available", r.version), "Open Hearthlink to install the update.")
+                        };
+                        env.notify(&title, body);
                         env.config.write().unwrap().notified_app_version = Some(r.version);
                         env.save();
                     }
@@ -244,13 +249,28 @@ pub fn how_to_update() -> &'static str {
         core::install_kind() == Install::Package && pacman_owned(&std::env::current_exe().unwrap_or_default())
     });
     if aur {
-        return "Installed from the AUR: update it with your AUR helper (yay -Syu or paru -Syu).";
+        return core::i18n::tr(
+            "Installed from the AUR: update it with your AUR helper (yay -Syu or paru -Syu).",
+            "Über das AUR installiert: bitte mit deinem AUR-Helper aktualisieren (yay -Syu oder paru -Syu).",
+        );
     }
     match core::install_kind() {
-        Install::Flatpak => "Updates the installed Flatpak from the verified release bundle. System installations may request authorization.",
-        Install::AppImage => "Replaces this AppImage at its current location and keeps a backup. Restart when ready.",
-        Install::Package => "Downloads the matching DEB/RPM and uses PackageKit (may request authorization), or opens your software installer.",
-        Install::Local => "Replaces this executable at its current location and keeps a backup. The folder must be writable.",
+        Install::Flatpak => core::i18n::tr(
+            "Updates the installed Flatpak from the verified release bundle. System installations may request authorization.",
+            "Aktualisiert das installierte Flatpak aus dem geprüften Release-Paket. Systeminstallationen fragen ggf. nach dem Passwort.",
+        ),
+        Install::AppImage => core::i18n::tr(
+            "Replaces this AppImage at its current location and keeps a backup. Restart when ready.",
+            "Ersetzt dieses AppImage am aktuellen Speicherort und legt eine Sicherung an. Neustart, sobald du bereit bist.",
+        ),
+        Install::Package => core::i18n::tr(
+            "Downloads the matching DEB/RPM and uses PackageKit (may request authorization), or opens your software installer.",
+            "Lädt das passende DEB/RPM herunter und nutzt PackageKit (fragt ggf. nach dem Passwort) oder öffnet deine Paketverwaltung.",
+        ),
+        Install::Local => core::i18n::tr(
+            "Replaces this executable at its current location and keeps a backup. The folder must be writable.",
+            "Ersetzt diese Programmdatei am aktuellen Speicherort und legt eine Sicherung an. Der Ordner muss beschreibbar sein.",
+        ),
     }
 }
 
