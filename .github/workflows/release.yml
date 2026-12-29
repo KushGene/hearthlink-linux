@@ -89,14 +89,15 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           f="$(find dist -name '*.flatpak' | head -1)"
           [ -n "$f" ] && mv "$f" "dist/Hearthlink-$v-x86_64.flatpak" || true
-      - name: Generate API-independent update catalog
+      - name: Generate API-independent update catalog and release notes
         run: |
           python3 -m unittest discover -s tools -p 'test_update_manifest.py'
-          python3 tools/write-update-manifest.py "${GITHUB_REF_NAME#v}" dist
+          python3 tools/write-update-manifest.py "${GITHUB_REF_NAME#v}" dist --changelog CHANGELOG.md --release-notes-out release-notes.md
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           draft: true
           fail_on_unmatched_files: true
       - name: Publish only after all packages and update metadata are uploaded
