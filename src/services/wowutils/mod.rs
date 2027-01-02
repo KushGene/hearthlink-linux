@@ -1,4 +1,4 @@
-//! WowUtils: what the WowUtils Bridge 1.2.0 does. It sends the character data the
+//! WowUtils: what the WowUtils Bridge 1.3.0 does. It sends the character data the
 //! `wowutils` addon collects (gear, vault, currencies, quests…) to wowutils.com, and
 //! brings each selected raid group's wishlists and droptimizers back into the game by
 //! writing the `wowutils_data` addon's `data.lua`.
@@ -10,7 +10,7 @@
 //!
 //! Reverse engineered from the Bridge (NativeAOT build) and checked against files a real
 //! Bridge install wrote. The Bridge's config also has an (empty, unused) `connectors`
-//! section; 1.2.0 has no code behind it, so there's nothing to port.
+//! section; 1.3.0 has no code behind it, so there's nothing to port.
 
 mod forever;
 mod loot_history;
@@ -36,7 +36,7 @@ pub static META: Meta = Meta {
     icon: include_bytes!("../../../assets/icons/wowutils.png"),
     website: "https://wowutils.com/bridge",
     upstream_app: "WowUtils Bridge",
-    ported_version: "1.2.0",
+    ported_version: "1.3.0",
     upstream_url: "https://wowutils.com/bridge",
     runs_official: false,
 };
@@ -50,14 +50,15 @@ const DATA_ADDON: &str = "wowutils_data";
 /// the Bridge and this app without either refusing the other's file.
 const GENERATED_MARK: &str = "-- WowUtils Bridge generated file. Do not edit.";
 const DATA_SCHEMA: i64 = 4;
-/// `schemaVersion` of the character upload (accepted by the API, 2026-10-27).
-const UPLOAD_SCHEMA: i64 = 1;
+/// `schemaVersion` of the character upload (Bridge 1.3.0 sends v2 with `game`, roster filtering and `items`).
+const UPLOAD_SCHEMA: i64 = 2;
 const DEFAULT_POLL: i64 = 300;
 /// Data the site refused is sent again only when it changes, or after this long.
 const REFUSED_RETRY: i64 = 6 * 3600;
 const MIN_POLL: i64 = 60;
 
-const DATA_TOC: &str = "## Interface: 120007, 120100\n## Title: wowutils_data\n## Notes: wowutils desktop data\n## Author: Ironi\n## Version: 0.0.1\n## IconTexture: Interface\\AddOns\\wowutils\\media\\logo.png\n## DefaultState: enabled\n## Category: wowutils\n\ncore.lua\ndata.lua\n";
+const DEFAULT_INTERFACE: &str = "120007";
+const DATA_TOC_BODY: &str = "## Title: wowutils_data\n## Notes: wowutils desktop data\n## Author: Ironi\n## Version: 0.0.1\n## IconTexture: Interface\\AddOns\\wowutils\\media\\logo.png\n## DefaultState: enabled\n## Category: wowutils\n\ncore.lua\ndata.lua\n";
 const DATA_CORE: &str = "local addon_name, ns = ...\n\nWowUtilsPublicDataAPI = {}\n\nWowUtilsPublicDataAPI.GetFullData = function()\n    return ns.data\nend\n";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +81,8 @@ struct Config {
     last_upload: i64,
     /// Whether the group choice of a Windows Bridge install was looked for already.
     imported_bridge: bool,
+    /// Hide the "missing in some WoW versions" addon notice.
+    dismiss_partial_addon: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -612,14 +615,56 @@ impl Inner {
 
     // ---- character data --------------------------------------------------------------
 
-    /// Every account folder with a `wowutils.lua`.
-    fn find_accounts(&self) -> Vec<(String, String, String, PathBuf)> {
+    /// Every account folder with a `wowutils.lua`, with `is_forever`.
+    fn find_accounts(&self) -> Vec<(String, String, String, PathBuf, bool)> {
         let mut out = Vec::new();
         for f in self.env.flavors() {
+            let is_forever = core::wow::is_forever(&f);
             for (account, sv) in f.accounts() {
                 let file = sv.join(format!("{ADDON}.lua"));
                 if file.is_file() {
-                    out.push((format!("{}/{}", f.folder, account), f.display_name(), account, file));
+                    out.push((format!("{}/{}", f.folder, account), f.display_name(), account, file, is_forever));
+                }
+            }
+        }
+        out
+    }
+
+    fn retail_roster_keys(&self, cfg: &Config) -> std::collections::HashSet<String> {
+        let live_groups = self.st.lock().unwrap().groups.clone().unwrap_or_default();
+        let mut out = std::collections::HashSet::new();
+        let Some(ids) = route_group_ids(&live_groups, &cfg.selected_groups, &cfg.group_games, false) else {
+            return out;
+        };
+        for id in ids {
+            if let Some(p) = group_payload(id) {
+                for (n, realm) in roster_entries(&p) {
+                    out.insert(format!("{n}-{realm}"));
+                }
+            }
+        }
+        out
+    }
+
+    fn forever_ruleset_map(&self, cfg: &Config) -> BTreeMap<String, Vec<i64>> {
+        let live_groups = self.st.lock().unwrap().groups.clone().unwrap_or_default();
+        let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        let Some(ids) = route_group_ids(&live_groups, &cfg.selected_groups, &cfg.group_games, true) else {
+            return out;
+        };
+        for id in ids {
+            let ruleset_id = live_groups
+                .iter()
+                .find(|g| &g.id == id)
+                .and_then(|g| g.ruleset_id.as_ref())
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+            let Some(rid) = ruleset_id else { continue };
+            if let Some(p) = group_payload(id) {
+                for (n, realm) in roster_entries(&p) {
+                    let entry = out.entry(format!("{n}-{realm}")).or_default();
+                    if !entry.contains(&rid) {
+                        entry.push(rid);
+                    }
                 }
             }
         }
@@ -629,9 +674,11 @@ impl Inner {
     fn upload_characters(&self, force: bool) -> Result<(), ApiError> {
         let cfg = self.cfg.lock().unwrap().clone();
         let scope = self.st.lock().unwrap().upload_scope.clone();
+        let retail_roster = self.retail_roster_keys(&cfg);
+        let forever_rulesets = self.forever_ruleset_map(&cfg);
         let mut views = Vec::new();
         let mut next = DEFAULT_POLL;
-        for (key, flavor, account, file) in self.find_accounts() {
+        for (key, flavor, account, file, is_forever) in self.find_accounts() {
             let mut view = AccountView {
                 key: key.clone(),
                 flavor,
@@ -649,8 +696,8 @@ impl Inner {
                 views.push(view);
                 continue;
             }
-            let mut body = match read_upload(&file) {
-                Ok(Some(b)) => b,
+            let db = match read_db(&file) {
+                Ok(Some(d)) => d,
                 Ok(None) => {
                     view.status = "the addon hasn't written any data yet".into();
                     views.push(view);
@@ -663,24 +710,26 @@ impl Inner {
                     continue;
                 }
             };
-            view.characters = body["ownCharacters"].as_array().map_or(0, |a| a.len())
-                + body["others"].as_array().map_or(0, |a| a.len());
-            let keys = |k: &str| -> Vec<String> {
-                body[k]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| c["droptimizerKey"].as_str())
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
+            let raw_own = raw_chars(&db["ownCharacters"]);
+            let raw_others = raw_chars(&db["others"]);
+            view.characters = raw_own.len() + raw_others.len();
+            let keys = |list: &[&Value]| -> Vec<String> {
+                list.iter()
+                    .filter_map(|c| char_key(c))
                     .collect()
             };
-            view.own_keys = keys("ownCharacters");
-            view.other_keys = keys("others");
-            // The site can ask for the player's own characters only, or for nothing for now.
-            if scope == "own" {
-                body["others"] = json!([]);
-            }
+            view.own_keys = keys(&raw_own);
+            view.other_keys = keys(&raw_others);
+            let filter = if is_forever {
+                UploadFilter::Forever(&forever_rulesets)
+            } else {
+                UploadFilter::Retail(&retail_roster)
+            };
+            let Some(body) = build_upload(&db, chrono::Utc::now(), is_forever, &filter, scope != "own") else {
+                view.status = "no characters on your selected raid groups' rosters".into();
+                views.push(view);
+                continue;
+            };
             let hash = content_hash(&body);
             if !force && cfg.sent_hashes.get(&key) == Some(&hash) {
                 view.status = "sent, nothing new since".into();
@@ -800,9 +849,9 @@ impl Inner {
         };
         match run() {
             Ok(()) => {
-                let (last, who, selected, saved_games) = {
+                let (last, who, selected, saved_games, dismiss_partial) = {
                     let c = self.cfg.lock().unwrap();
-                    (c.last_upload, c.battletag.clone(), c.selected_groups.clone(), c.group_games.clone())
+                    (c.last_upload, c.battletag.clone(), c.selected_groups.clone(), c.group_games.clone(), c.dismiss_partial_addon)
                 };
                 let groups = self.st.lock().unwrap().groups.clone().unwrap_or_default();
                 let missing_for_selected = addon_flavors.iter().any(|(_, is_forever, has)| {
@@ -826,7 +875,7 @@ impl Inner {
                     (Health::Attention, core::i18n::tr("No WoW game folder found", "Kein WoW-Spielordner gefunden").to_string())
                 } else if !addon_flavors.iter().any(|(_, _, has)| *has) {
                     (Health::Attention, core::i18n::tr("WowUtils addon missing", "WowUtils-Addon fehlt").to_string())
-                } else if missing_for_selected {
+                } else if missing_for_selected && !dismiss_partial {
                     (
                         Health::Attention,
                         core::i18n::tr(
@@ -877,7 +926,7 @@ impl Inner {
     /// /reload); uploads then go out right away instead of on the next poll.
     fn files_changed(&self) -> bool {
         let st = self.st.lock().unwrap();
-        self.find_accounts().iter().any(|(key, _, _, file)| {
+        self.find_accounts().iter().any(|(key, _, _, file, _)| {
             let t = mtime(file);
             // Give the game a moment to finish writing.
             t + 5 < core::now_unix() && st.accounts.iter().find(|a| &a.key == key).is_none_or(|a| a.file_time != t)
@@ -970,7 +1019,10 @@ impl Service for WowUtils {
                     }
                 },
             );
-        } else if !addon_flavors.is_empty() && addon_flavors.iter().any(|(_, _, has)| !*has) {
+        } else if !addon_flavors.is_empty()
+            && addon_flavors.iter().any(|(_, _, has)| !*has)
+            && (addon_flavors.iter().all(|(_, _, has)| !*has) || !cfg.dismiss_partial_addon)
+        {
             let all_missing = addon_flavors.iter().all(|(_, _, has)| !*has);
             let title = if all_missing {
                 tr("WowUtils addon missing", "WowUtils-Addon fehlt")
@@ -992,8 +1044,21 @@ impl Service for WowUtils {
                 ),
                 |ui| {
                     crate::ui::flavor_badges(ui, &badges);
-                    ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "CurseForge"), "https://www.curseforge.com/wow/addons/wowutils");
+                    crate::ui::curseforge_link(ui, "CurseForge", 1620704, "https://www.curseforge.com/wow/addons/wowutils");
                     ui.hyperlink_to(crate::ui::ib(crate::ui::icon::EXTERNAL, "Wago"), "https://addons.wago.io/addons/wowutils");
+                    if !all_missing
+                        && ui
+                            .small_button(crate::ui::ib(crate::ui::icon::X, tr("Dismiss", "Ausblenden")))
+                            .on_hover_text(tr(
+                                "Hide this notice if you only use the addon in some WoW versions.",
+                                "Diesen Hinweis ausblenden, wenn du das Addon nur in bestimmten WoW-Versionen nutzt.",
+                            ))
+                            .clicked()
+                    {
+                        i.cfg.lock().unwrap().dismiss_partial_addon = true;
+                        i.save();
+                        i.common.wake();
+                    }
                 },
             );
         }
@@ -1372,36 +1437,74 @@ fn content_hash(body: &Value) -> String {
     core::sha256_hex(&serde_json::to_vec(&b).unwrap_or_default())[..12].to_string()
 }
 
-/// Reads `WowUtilsDB` and builds the `/bridge/v1/characters` body. `Ok(None)` when the
-/// addon hasn't written its data yet.
-fn read_upload(file: &Path) -> anyhow::Result<Option<Value>> {
+enum UploadFilter<'a> {
+    Retail(&'a std::collections::HashSet<String>),
+    Forever(&'a BTreeMap<String, Vec<i64>>),
+    #[cfg(test)]
+    Unfiltered,
+}
+
+fn raw_chars(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Object(m) => m.values().filter(|c| c.is_object()).collect(),
+        Value::Array(a) => a.iter().filter(|c| c.is_object()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn char_key(c: &Value) -> Option<String> {
+    c["droptimizerKey"].as_str().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+}
+
+/// Reads `WowUtilsDB` from `wowutils.lua` as JSON. `Ok(None)` when the addon hasn't written
+/// its data yet.
+fn read_db(file: &Path) -> anyhow::Result<Option<Value>> {
     let src = std::fs::read(file)?;
     let Some(db) = lua::read_global(&src, "WowUtilsDB").map_err(|e| anyhow::anyhow!("{e}"))? else {
         return Ok(None);
     };
-    let db = lua::to_json(&db);
-    Ok(build_upload(&db, chrono::Utc::now()))
+    Ok(Some(lua::to_json(&db)))
 }
 
-fn build_upload(db: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<Value> {
-    let chars = |k: &str| -> Vec<Value> {
-        match &db[k] {
-            Value::Object(m) => m.values().filter(|c| c.is_object()).map(character).collect(),
-            Value::Array(a) => a.iter().filter(|c| c.is_object()).map(character).collect(),
-            _ => Vec::new(),
-        }
+fn build_upload(
+    db: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+    is_forever: bool,
+    filter: &UploadFilter<'_>,
+    include_others: bool,
+) -> Option<Value> {
+    let raw_own = raw_chars(&db["ownCharacters"]);
+    let raw_others = raw_chars(&db["others"]);
+    let region = db["lastCharacter"]["region"]
+        .as_i64()
+        .or_else(|| raw_own.iter().chain(&raw_others).find_map(|c| c["region"].as_i64()))
+        .filter(|r| (1..=5).contains(r))?;
+    let map_list = |list: &[&Value]| -> Vec<Value> {
+        list.iter()
+            .filter_map(|c| match filter {
+                UploadFilter::Retail(roster) => {
+                    let key = char_key(c)?;
+                    roster.contains(&key).then(|| character(c, None))
+                }
+                UploadFilter::Forever(rulesets) => {
+                    let key = char_key(c)?;
+                    let ids = rulesets.get(&key)?;
+                    (ids.len() == 1).then(|| character(c, Some(ids[0])))
+                }
+                #[cfg(test)]
+                UploadFilter::Unfiltered => Some(character(c, None)),
+            })
+            .collect()
     };
-    let own = chars("ownCharacters");
-    let others = chars("others");
+    let own = map_list(&raw_own);
+    let others = if include_others { map_list(&raw_others) } else { Vec::new() };
     if own.is_empty() && others.is_empty() {
         return None;
     }
-    let region = db["lastCharacter"]["region"]
-        .as_i64()
-        .or_else(|| own.iter().chain(&others).find_map(|c| c["region"].as_i64()));
     // The API rejects nulls ("expected string, received null"): absent fields are left out.
     let mut body = json!({
         "schemaVersion": UPLOAD_SCHEMA,
+        "game": if is_forever { "forever" } else { "retail" },
         "collectedAt": now.timestamp(),
         "region": region,
         "lastSeenWeeklyReset": db["lastSeenWeeklyReset"],
@@ -1453,9 +1556,64 @@ fn pick(src: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().map(|k| (k.to_string(), src.get(*k).cloned().unwrap_or(Value::Null))).collect())
 }
 
+/// Normalizes a `wowutils` `itemCache2` item string to `"itemId"` or `"itemId:bonus1:..."`.
+fn normalize_item_cache_entry(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('W') {
+        return None;
+    }
+    let parts: Vec<&str> = raw.split(':').collect();
+    let is_pos_i32 = |s: &str| s.parse::<i32>().is_ok_and(|n| n > 0);
+    if !is_pos_i32(parts[0]) {
+        return None;
+    }
+    if parts.len() <= 12 || parts[12].is_empty() {
+        return Some(parts[0].to_string());
+    }
+    let count: i32 = parts[12].parse().ok()?;
+    if !(0..=32).contains(&count) {
+        return None;
+    }
+    let end = 13 + count as usize;
+    if parts.len() < end {
+        return None;
+    }
+    let bonuses = &parts[13..end];
+    if !bonuses.iter().all(|b| is_pos_i32(b)) {
+        return None;
+    }
+    if bonuses.is_empty() {
+        return Some(parts[0].to_string());
+    }
+    Some(format!("{}:{}", parts[0], bonuses.join(":")))
+}
+
+/// Maps `c["itemCache2"]` (`e`, `bg`, `bk`) into the v2 upload's `items` (`worn`, `bags`, `bank`).
+fn parse_item_cache2(c: &Value) -> Option<Value> {
+    let cache = c.get("itemCache2")?.as_object()?;
+    let is_table = |v: &Value| v.is_object() || v.is_array();
+    let mut out = Map::new();
+    if let Some(e) = cache.get("e").filter(|v| is_table(v)) {
+        let worn: Map<String, Value> = as_object(e)
+            .into_iter()
+            .filter_map(|(slot, v)| normalize_item_cache_entry(v.as_str()?).map(|s| (slot, Value::String(s))))
+            .collect();
+        out.insert("worn".into(), Value::Object(worn));
+    }
+    for (src_key, dst_key) in [("bg", "bags"), ("bk", "bank")] {
+        if let Some(t) = cache.get(src_key).filter(|v| is_table(v)) {
+            let list: Vec<Value> = as_list(t)
+                .into_iter()
+                .filter_map(|v| normalize_item_cache_entry(v.as_str()?).map(Value::String))
+                .collect();
+            out.insert(dst_key.into(), Value::Array(list));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 /// One character the way the Bridge sends it: the addon's record with a fixed set of
-/// fields; the addon's own bookkeeping (`items`, `extra`, slugs, `itemCache`) stays home.
-fn character(c: &Value) -> Value {
+/// fields; the addon's own bookkeeping (`extra`, slugs, raw `itemCache`) stays home.
+fn character(c: &Value, ruleset_id: Option<i64>) -> Value {
     let mut out = Map::new();
     for k in [
         "guid", "name", "class", "region", "droptimizerKey", "guildSlug", "lastUpdate", "lastUpdateReceived",
@@ -1464,6 +1622,9 @@ fn character(c: &Value) -> Value {
         "weeklyRewardsUpdate", "lockouts", "lockoutsUpdated", "dungeonsDone", "dungeonsUpdated", "addonVersion",
     ] {
         out.insert(k.into(), c.get(k).cloned().unwrap_or(Value::Null));
+    }
+    if let Some(rid) = ruleset_id {
+        out.insert("rulesetId".into(), json!(rid));
     }
     let dict = |k: &str| c.get(k).filter(|v| !v.is_null()).map(|v| Value::Object(as_object(v)));
     out.insert("watermarks".into(), dict("watermarks").unwrap_or(Value::Null));
@@ -1513,6 +1674,10 @@ fn character(c: &Value) -> Value {
             )
         }),
     );
+    if let Some(items) = parse_item_cache2(c) {
+        out.insert("items".into(), items);
+    }
+    out.insert("itemsUpdated".into(), c.get("itemCacheUpdated").cloned().unwrap_or(Value::Null));
     Value::Object(out)
 }
 
@@ -1564,6 +1729,20 @@ fn existing_data(path: &Path) -> Option<(i64, String)> {
     Some((field("rev=")?.parse().ok()?, field("hash=").unwrap_or_default()))
 }
 
+/// Reads `## Interface:` from the sibling `wowutils/wowutils.toc`, falling back to `120007`.
+fn read_wowutils_interface(addons_dir: &Path) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^##\s*Interface\s*:\s*(\d{5,6}(?:\s*,\s*\d{5,6})*)\s*$").unwrap()
+    });
+    let Ok(text) = std::fs::read_to_string(addons_dir.join(ADDON).join("wowutils.toc")) else {
+        return DEFAULT_INTERFACE.to_string();
+    };
+    text.lines()
+        .find_map(|line| re.captures(line.trim_end_matches('\r')).map(|c| c[1].to_string()))
+        .unwrap_or_else(|| DEFAULT_INTERFACE.to_string())
+}
+
 /// Writes `wowutils_data/data.lua` (and the addon's two other files when missing) from
 /// the groups' payloads as the site sent them. Returns the new revision, or `None` when
 /// the content was already there.
@@ -1582,7 +1761,9 @@ fn write_data_lua(dir: &Path, payloads: &[String]) -> anyhow::Result<Option<i64>
         return Ok(None);
     }
     std::fs::create_dir_all(dir)?;
-    for (name, content) in [("wowutils_data.toc", DATA_TOC), ("core.lua", DATA_CORE)] {
+    let iface = dir.parent().map(read_wowutils_interface).unwrap_or_else(|| DEFAULT_INTERFACE.to_string());
+    let toc = format!("## Interface: {iface}\n{DATA_TOC_BODY}");
+    for (name, content) in [("wowutils_data.toc", toc.as_str()), ("core.lua", DATA_CORE)] {
         let p = dir.join(name);
         if !p.exists() {
             std::fs::write(&p, content)?;
@@ -1669,14 +1850,110 @@ mod tests {
             "quests": {"96441": {"completed": true, "completedWarbound": true}},
             "vaultData": [{"itemId": 1, "claimID": 2, "picked": false, "foo": 1}],
             "watermarks": [5, 6],
+            "itemCache2": {
+                "e": {"1": "12345::::::::80::::2:100:200:", "2": "W999"},
+                "bg": {"2": "22222::::::::80::::0:", "1": "11111"},
+                "bk": ["33333::::::::80::::1:42:"]
+            },
+            "itemCacheUpdated": 1700000000
         });
-        let o = character(&c);
-        assert!(o.get("items").is_none() && o.get("extra").is_none());
+        let o = character(&c, None);
+        assert!(o.get("extra").is_none());
+        assert!(o.get("rulesetId").is_none());
         assert_eq!(o["quests"]["96441"]["isWeeklyQuest"], Value::Null);
         assert_eq!(o["vaultData"][0]["claimID"], 2);
         assert!(o["vaultData"][0].get("foo").is_none());
         assert_eq!(o["watermarks"]["2"], 6);
         assert_eq!(o["lastLogout"], Value::Null);
+        assert_eq!(o["items"]["worn"], json!({"1": "12345:100:200"}));
+        assert_eq!(o["items"]["bags"], json!(["11111", "22222"]));
+        assert_eq!(o["items"]["bank"], json!(["33333:42"]));
+        assert_eq!(o["itemsUpdated"], 1700000000);
+    }
+
+    #[test]
+    fn item_cache2_normalization() {
+        assert_eq!(normalize_item_cache_entry("12345"), Some("12345".into()));
+        assert_eq!(normalize_item_cache_entry("12345::::::::80::::"), Some("12345".into()));
+        assert_eq!(normalize_item_cache_entry("12345::::::::80::::0:"), Some("12345".into()));
+        assert_eq!(normalize_item_cache_entry("12345::::::::80::::2:10:20:extra"), Some("12345:10:20".into()));
+        assert_eq!(normalize_item_cache_entry(""), None);
+        assert_eq!(normalize_item_cache_entry("W12345"), None);
+        assert_eq!(normalize_item_cache_entry("0"), None);
+        assert_eq!(normalize_item_cache_entry("-1"), None);
+        // > 32 bonus IDs rejected
+        let too_many = format!("12345::::::::80::::33:{}", vec!["1"; 33].join(":"));
+        assert_eq!(normalize_item_cache_entry(&too_many), None);
+        // Truncated bonus list rejected
+        assert_eq!(normalize_item_cache_entry("12345::::::::80::::2:10"), None);
+        // Non-numeric / non-positive bonus ID rejected
+        assert_eq!(normalize_item_cache_entry("12345::::::::80::::1:abc"), None);
+        assert_eq!(normalize_item_cache_entry("12345::::::::80::::1:0"), None);
+        // Absent itemCache2 -> None
+        assert_eq!(parse_item_cache2(&json!({"name": "A"})), None);
+    }
+
+    #[test]
+    fn upload_v2_retail_and_forever() {
+        let now = chrono::Utc::now();
+        let db = json!({
+            "lastCharacter": {"region": 3},
+            "ownCharacters": {
+                "a": {"name": "Alice", "region": 3, "droptimizerKey": "Alice-100"},
+                "b": {"name": "Bob", "region": 3, "droptimizerKey": "Bob-100"},
+                "c": {"name": "Carol", "region": 3, "droptimizerKey": "Carol-100"},
+            },
+            "others": {
+                "d": {"name": "Dave", "region": 3, "droptimizerKey": "Alice-100"},
+            }
+        });
+
+        let mut roster = std::collections::HashSet::new();
+        roster.insert("alice-100".to_string());
+        let retail = build_upload(&db, now, false, &UploadFilter::Retail(&roster), true).unwrap();
+        assert_eq!(retail["schemaVersion"], 2);
+        assert_eq!(retail["game"], "retail");
+        assert_eq!(retail["ownCharacters"].as_array().unwrap().len(), 1);
+        assert_eq!(retail["ownCharacters"][0]["name"], "Alice");
+        assert!(retail["ownCharacters"][0].get("rulesetId").is_none());
+        assert_eq!(retail["others"].as_array().unwrap().len(), 1);
+
+        let retail_own_only = build_upload(&db, now, false, &UploadFilter::Retail(&roster), false).unwrap();
+        assert_eq!(retail_own_only["others"].as_array().unwrap().len(), 0);
+
+        let mut rulesets = BTreeMap::new();
+        rulesets.insert("alice-100".to_string(), vec![7]);
+        rulesets.insert("bob-100".to_string(), vec![7, 8]); // ambiguous -> skipped
+        let forever = build_upload(&db, now, true, &UploadFilter::Forever(&rulesets), false).unwrap();
+        assert_eq!(forever["schemaVersion"], 2);
+        assert_eq!(forever["game"], "forever");
+        let own = forever["ownCharacters"].as_array().unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0]["name"], "Alice");
+        assert_eq!(own[0]["rulesetId"], 7);
+
+        let bad_region = json!({
+            "lastCharacter": {"region": 9},
+            "ownCharacters": {"a": {"name": "Alice", "region": 9, "droptimizerKey": "Alice-100"}}
+        });
+        assert!(build_upload(&bad_region, now, false, &UploadFilter::Retail(&roster), true).is_none());
+    }
+
+    #[test]
+    fn data_toc_reads_sibling_wowutils_interface() {
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path();
+        let data_dir = addons.join(DATA_ADDON);
+        let wowutils_dir = addons.join(ADDON);
+        std::fs::create_dir_all(&wowutils_dir).unwrap();
+        std::fs::write(wowutils_dir.join("wowutils.toc"), "## Title: wowutils\r\n## Interface: 120100, 120007\r\n").unwrap();
+        assert_eq!(read_wowutils_interface(addons), "120100, 120007");
+        write_data_lua(&data_dir, &["{\"id\":\"g1\"}".into()]).unwrap();
+        let toc = std::fs::read_to_string(data_dir.join("wowutils_data.toc")).unwrap();
+        assert!(toc.starts_with("## Interface: 120100, 120007\n"));
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        assert_eq!(read_wowutils_interface(tmp2.path()), "120007");
     }
 
     /// One worker round against the real site with the real config (as the app would do).
@@ -1726,7 +2003,9 @@ mod tests {
         let real = std::fs::read_to_string(std::env::var("WU_DATA").unwrap()).unwrap();
         let dir = std::env::temp_dir().join(format!("hearthlink-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let up = read_upload(Path::new(&std::env::var("WU_SV").unwrap())).unwrap().unwrap();
+        let sv_path = PathBuf::from(std::env::var("WU_SV").unwrap());
+        let db = read_db(&sv_path).unwrap().unwrap();
+        let up = build_upload(&db, chrono::Utc::now(), false, &UploadFilter::Unfiltered, true).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("upload.json"), serde_json::to_vec_pretty(&up).unwrap()).unwrap();
         eprintln!("upload written to {}", dir.display());
@@ -1736,7 +2015,6 @@ mod tests {
         let hash = |s: &str| s.split_whitespace().find_map(|w| w.strip_prefix("hash=")).unwrap().to_string();
         assert_eq!(hash(&ours), hash(&real), "hash differs");
         assert!(body(&ours) == body(&real), "data.lua body differs");
-        let up = read_upload(Path::new(&std::env::var("WU_SV").unwrap())).unwrap().unwrap();
         eprintln!("upload: {} own, {} others, {} bytes", up["ownCharacters"].as_array().unwrap().len(), up["others"].as_array().unwrap().len(), serde_json::to_vec(&up).unwrap().len());
         std::fs::write(dir.join("upload.json"), serde_json::to_vec_pretty(&up).unwrap()).unwrap();
         eprintln!("written to {}", dir.display());

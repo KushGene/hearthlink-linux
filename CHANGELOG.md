@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.2 (2027-01-02)
+
+- **WowUtils (Bridge 1.3.0):** updated character uploads to schema v2 (`game`, region validation, client-side roster filtering, unambiguous `rulesetId` for WoW Forever, and `itemCache2` → `items` `worn`/`bags`/`bank` + `itemsUpdated`); `wowutils_data.toc` now copies `## Interface:` from the sibling `wowutils.toc` (fallback `120007`).
+- **TradeSkillMaster:** removed the `TradeSkillMaster_AppHelper` addon requirement, warning, and CurseForge link (no longer needed by the latest TSM release).
+- **Dismissible partial addon notices:** the "missing in some WoW versions" callout in WowUtils and Wowhead can now be permanently dismissed (clearing the `Health::Attention` status as well) when you intentionally only use an addon in selected WoW versions.
+- **CurseForge app deep links:** CurseForge addon links across WowUtils, TradeSkillMaster, and wowaudit now detect an installed CurseForge desktop app (ignoring third-party handlers like Prism Launcher) and open `curseforge://install?addonId=<ID>` directly, falling back to the browser when not installed.
+
 ## 1.6.1 (2026-12-29)
 
 ### Missing addons & status clarity

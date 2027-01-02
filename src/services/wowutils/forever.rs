@@ -1,4 +1,4 @@
-//! WoW Forever sync for WowUtils Bridge 1.2.0:
+//! WoW Forever sync for WowUtils Bridge 1.3.0:
 //!
 //! - Reads `localData.lootWindows`, `localData.awards` and `localData.presence` from
 //!   `WowUtilsDB` in WoW Forever accounts.

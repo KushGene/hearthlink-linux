@@ -1,4 +1,4 @@
-//! Sending RCLootCouncil's loot history to raid groups the way the WowUtils Bridge 1.2.0
+//! Sending RCLootCouncil's loot history to raid groups the way the WowUtils Bridge 1.3.0
 //! does it, for groups whose admins turned on importing:
 //!
 //! 1. Awards that left RCLootCouncil are reported (`/loot-history/removals`) so the

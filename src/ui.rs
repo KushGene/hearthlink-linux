@@ -226,6 +226,19 @@ pub fn flavor_badges(ui: &mut egui::Ui, items: &[(&str, bool, &str)]) {
     });
 }
 
+/// Link to a CurseForge addon: opens directly in the CurseForge desktop app when installed,
+/// otherwise opens the CurseForge web page in the browser.
+pub fn curseforge_link(ui: &mut egui::Ui, label: &str, addon_id: u64, web_url: &str) {
+    let hover = if crate::core::has_curseforge_app() {
+        crate::core::i18n::tr("Open in CurseForge app", "In der CurseForge-App öffnen")
+    } else {
+        web_url
+    };
+    if ui.link(ib(icon::EXTERNAL, label)).on_hover_text(hover).clicked() {
+        crate::core::open_curseforge_addon(addon_id, web_url);
+    }
+}
+
 /// Two-step inline confirmation button for destructive actions.
 /// Returns `true` only when the user clicks the confirmation button.
 pub fn confirm_button(

@@ -28,6 +28,24 @@ impl Entry {
 
 pub const RELEASES: &[Entry] = &[
     Entry {
+        version: "1.6.2",
+        date: "2027-01-02",
+        summary_en: "WowUtils Bridge 1.3.0, direct CurseForge app links, and quieter multi-version addon notices.",
+        summary_de: "WowUtils Bridge 1.3.0, direkte CurseForge-App-Links und schließbare Addon-Hinweise.",
+        items_en: &[
+            "Updated WowUtils to follow Bridge 1.3.0: sends equipped, bag, and bank items (`itemCache2`), supports the v2 character upload format with roster filtering, and keeps `wowutils_data.toc` in sync with your WoW version.",
+            "CurseForge addon links now detect an installed CurseForge desktop app and open the addon directly there instead of in the browser (with automatic browser fallback).",
+            "You can now dismiss \"missing in some WoW versions\" addon notices in WowUtils and Wowhead if you only use an addon in e.g. Retail.",
+            "TradeSkillMaster no longer asks for the obsolete `TradeSkillMaster_AppHelper` addon.",
+        ],
+        items_de: &[
+            "WowUtils auf Bridge 1.3.0 aktualisiert: sendet jetzt angelegte, Taschen- und Bank-Items, nutzt das neue v2-Upload-Format mit Roster-Filterung und übernimmt die WoW-Interface-Version automatisch für `wowutils_data.toc`.",
+            "CurseForge-Addon-Links erkennen jetzt eine installierte CurseForge-App und öffnen Addons direkt dort statt im Browser (mit automatischem Browser-Fallback).",
+            "Hinweise wie „Addon fehlt in einigen WoW-Versionen“ lassen sich bei WowUtils und Wowhead jetzt ausblenden, falls du ein Addon z. B. nur in Retail nutzt.",
+            "TradeSkillMaster verlangt nicht mehr nach dem veralteten Addon `TradeSkillMaster_AppHelper`.",
+        ],
+    },
+    Entry {
         version: "1.6.1",
         date: "2026-12-29",
         summary_en: "Clearer addon notices, German & English support, and smoother everyday use.",

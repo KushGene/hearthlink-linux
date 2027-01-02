@@ -158,6 +158,8 @@ struct Config {
     /// Send what the Looter's Sync button asks for (WoW Forever). On, like in the Windows
     /// client, also for settings saved before this option existed.
     in_game_sync: bool,
+    /// Hide the "missing in some WoW versions" Looter notice.
+    dismiss_partial_looter: bool,
 }
 
 impl Default for Config {
@@ -173,6 +175,7 @@ impl Default for Config {
             last_upload: 0,
             imported_from_wine: false,
             in_game_sync: true,
+            dismiss_partial_looter: false,
         }
     }
 }
@@ -1857,13 +1860,15 @@ impl Inner {
                     self.scan();
                 }
                 let p = self.pending.lock().unwrap().clone();
-                let keep_looter = self.cfg.lock().unwrap().keep_looter_updated;
+                let (keep_looter, dismiss_partial, token) = {
+                    let c = self.cfg.lock().unwrap();
+                    (c.keep_looter_updated, c.dismiss_partial_looter, c.token.clone())
+                };
                 let missing_looter = p.games.iter().any(|g| !g.looter_installed);
                 let all_missing_looter = !p.games.is_empty() && p.games.iter().all(|g| !g.looter_installed);
-                let token = self.cfg.lock().unwrap().token.clone();
                 let health = if p.games.is_empty() {
                     (Health::Attention, core::i18n::tr("No WoW game folder found", "Kein WoW-Spielordner gefunden").to_string())
-                } else if (all_missing_looter && !running) || (!keep_looter && missing_looter) {
+                } else if (all_missing_looter && !running) || (!keep_looter && missing_looter && !dismiss_partial) {
                     (Health::Attention, core::i18n::tr("Wowhead Looter addon missing", "Addon Wowhead Looter fehlt").to_string())
                 } else if running {
                     (
@@ -1988,7 +1993,16 @@ impl Service for Wowhead {
                     }
                 },
             );
-        } else if !p.games.is_empty() && p.games.iter().any(|g| !g.looter_installed) {
+        } else if !p.games.is_empty()
+            && p.games.iter().any(|g| !g.looter_installed)
+            && (p.games.iter().all(|g| !g.looter_installed) || !cfg.dismiss_partial_looter)
+        {
+            let all_missing = p.games.iter().all(|g| !g.looter_installed);
+            let title = if all_missing {
+                tr("Wowhead Looter addon missing", "Addon Wowhead Looter fehlt")
+            } else {
+                tr("Wowhead Looter addon missing in some WoW versions", "Addon Wowhead Looter fehlt in einigen WoW-Versionen")
+            };
             ui.add_space(8.0);
             let badges: Vec<(&str, bool, &str)> = p
                 .games
@@ -2004,7 +2018,7 @@ impl Service for Wowhead {
             crate::ui::callout(
                 ui,
                 Health::Attention,
-                tr("Wowhead Looter addon missing", "Addon Wowhead Looter fehlt"),
+                title,
                 tr(
                     "Install the Wowhead Looter addon to collect in-game drops, quests and character sync data.",
                     "Installiere das Addon Wowhead Looter, um Drops, Quests und Charakterdaten im Spiel zu sammeln.",
@@ -2019,6 +2033,19 @@ impl Service for Wowhead {
                                 Err(e) => i.common.error(format!("Update error: {}", core::friendly_error(&e))),
                             });
                         });
+                    }
+                    if !all_missing
+                        && ui
+                            .small_button(crate::ui::ib(crate::ui::icon::X, tr("Dismiss", "Ausblenden")))
+                            .on_hover_text(tr(
+                                "Hide this notice if you only use the addon in some WoW versions.",
+                                "Diesen Hinweis ausblenden, wenn du das Addon nur in bestimmten WoW-Versionen nutzt.",
+                            ))
+                            .clicked()
+                    {
+                        i.cfg.lock().unwrap().dismiss_partial_looter = true;
+                        i.save();
+                        i.common.wake();
                     }
                 },
             );

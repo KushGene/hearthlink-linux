@@ -71,6 +71,12 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.2" date="2027-01-02">
+      <description>
+        <p>Updated WowUtils to Bridge 1.3.0 (v2 character uploads with game, roster filtering, WoW Forever rulesetId, and itemCache2 gear/bags/bank; dynamic Interface version in wowutils_data.toc).</p>
+        <p>Removed the obsolete TradeSkillMaster_AppHelper addon requirement, made partial missing-addon notices dismissible in WowUtils and Wowhead, and added direct CurseForge desktop app deep links with browser fallback.</p>
+      </description>
+    </release>
     <release version="1.6.1" date="2026-12-29">
       <description>
         <p>Unified missing-addon and error callouts with per-flavor status chips, direct install/settings/retry actions, persistent in-game reload hints, and Health::Attention propagation across all services.</p>

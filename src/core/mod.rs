@@ -540,3 +540,284 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)
 }
+
+/// Splits a Freedesktop `.desktop` `Exec=` value into argv tokens, respecting quotes and escapes.
+fn parse_desktop_exec(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                ' ' | '\t' => {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '"' | '\'' => {
+                    in_token = true;
+                    quote = Some(c);
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    cur.push(c);
+                }
+            },
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Checks whether a parsed `.desktop` file represents the CurseForge desktop app (and not
+/// a third-party launcher such as Prism Launcher that also claims `x-scheme-handler/curseforge`).
+fn curseforge_exec_from_desktop(filename: &str, text: &str, exists: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let mut in_entry = false;
+    let mut name = String::new();
+    let mut wm_class = String::new();
+    let mut mime_types = String::new();
+    let mut try_exec = String::new();
+    let mut exec = String::new();
+    let mut hidden = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else { continue };
+        match key.trim() {
+            "Hidden" => hidden = val.trim().eq_ignore_ascii_case("true"),
+            "Name" => name = val.trim().to_string(),
+            "StartupWMClass" => wm_class = val.trim().to_string(),
+            "MimeType" => mime_types = val.trim().to_string(),
+            "TryExec" => try_exec = val.trim().to_string(),
+            "Exec" => exec = val.trim().to_string(),
+            _ => {}
+        }
+    }
+
+    if hidden {
+        return None;
+    }
+    if !mime_types.split(';').any(|m| m.trim().eq_ignore_ascii_case("x-scheme-handler/curseforge")) {
+        return None;
+    }
+    let hay = [filename.to_ascii_lowercase(), name.to_ascii_lowercase(), wm_class.to_ascii_lowercase()];
+    if !hay.iter().any(|s| s.contains("curseforge")) {
+        return None;
+    }
+    if hay.iter().any(|s| s.contains("prism") || s.contains("multimc") || s.contains("polymc")) {
+        return None;
+    }
+    if !try_exec.is_empty() && !exists(&try_exec) {
+        return None;
+    }
+    let tokens = parse_desktop_exec(&exec);
+    let mut idx = 0;
+    if tokens.get(idx).is_some_and(|t| t == "env" || t == "/usr/bin/env") {
+        idx += 1;
+        while tokens.get(idx).is_some_and(|t| t.contains('=')) {
+            idx += 1;
+        }
+    }
+    let exe = tokens.get(idx)?;
+    if exe.contains('/') && !exists(exe) {
+        return None;
+    }
+    Some(tokens)
+}
+
+/// Splits `Exec=` tokens into `(envs, program, args)` with Freedesktop field codes substituted.
+fn build_curseforge_command_parts(tokens: &[String], uri: &str) -> Option<(Vec<(String, String)>, String, Vec<String>)> {
+    let mut idx = 0;
+    let mut envs = Vec::new();
+    if tokens.get(idx).is_some_and(|t| t == "env" || t == "/usr/bin/env") {
+        idx += 1;
+        while let Some(t) = tokens.get(idx) {
+            if let Some((k, v)) = t.split_once('=') {
+                envs.push((k.to_string(), v.to_string()));
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let program = tokens.get(idx)?.clone();
+    let mut args = Vec::new();
+    let mut used_uri = false;
+    for t in &tokens[idx + 1..] {
+        match t.as_str() {
+            "%u" | "%U" => {
+                args.push(uri.to_string());
+                used_uri = true;
+            }
+            "%f" | "%F" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            _ => args.push(t.clone()),
+        }
+    }
+    if !used_uri {
+        args.push(uri.to_string());
+    }
+    Some((envs, program, args))
+}
+
+fn find_curseforge_exec() -> Option<Vec<String>> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Option<Vec<String>>)>> = Mutex::new(None);
+    if let Some((at, ref cached)) = *CACHE.lock().unwrap() {
+        if at.elapsed() < Duration::from_secs(30) {
+            return cached.clone();
+        }
+    }
+    let dirs = [
+        host_data_dir().join("applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/usr/share/applications"),
+        host_data_dir().join("flatpak/exports/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ];
+    let mut found = None;
+    'outer: for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if let Some(tokens) = curseforge_exec_from_desktop(fname, &text, |p| {
+                if p.contains('/') { std::path::Path::new(p).is_file() } else { true }
+            }) {
+                found = Some(tokens);
+                break 'outer;
+            }
+        }
+    }
+    *CACHE.lock().unwrap() = Some((Instant::now(), found.clone()));
+    found
+}
+
+/// True when the official CurseForge desktop app appears to be installed.
+pub fn has_curseforge_app() -> bool {
+    find_curseforge_exec().is_some()
+}
+
+/// Opens a CurseForge addon in the installed CurseForge desktop app (`curseforge://install?addonId=<ID>`),
+/// falling back to `web_url` in the browser when CurseForge isn't installed or fails to launch.
+pub fn open_curseforge_addon(addon_id: u64, web_url: &str) {
+    if let Some(tokens) = find_curseforge_exec() {
+        let uri = format!("curseforge://install?addonId={addon_id}");
+        if let Some((mut envs, program, args)) = build_curseforge_command_parts(&tokens, &uri) {
+            if !envs.iter().any(|(k, _)| k == "WAYLAND_DISPLAY") {
+                if let Some(w) = SESSION_WAYLAND_DISPLAY.get() {
+                    envs.push(("WAYLAND_DISPLAY".to_string(), w.to_string_lossy().into_owned()));
+                }
+            }
+            let env_refs: Vec<(&str, &std::ffi::OsStr)> =
+                envs.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v.as_str()))).collect();
+            let spawned = host_app_command(std::path::Path::new(&program), None, &env_refs, false)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if spawned.is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = open::that(web_url);
+}
+
+#[cfg(test)]
+mod curseforge_tests {
+    use super::*;
+
+    #[test]
+    fn detects_official_curseforge_desktop_entry() {
+        let desktop = "\
+[Desktop Entry]
+Type=Application
+Name=CurseForge
+TryExec=/home/user/Applications/curseforge.appimage
+Exec=env DESKTOPINTEGRATION=1 /home/user/Applications/curseforge.appimage --no-sandbox %U
+MimeType=x-scheme-handler/curseforge;x-scheme-handler/cfauth;
+StartupWMClass=CurseForge
+";
+        let tokens = curseforge_exec_from_desktop("curseforge.desktop", desktop, |_| true).unwrap();
+        let (envs, prog, args) = build_curseforge_command_parts(&tokens, "curseforge://install?addonId=1620704").unwrap();
+        assert_eq!(envs, vec![("DESKTOPINTEGRATION".into(), "1".into())]);
+        assert_eq!(prog, "/home/user/Applications/curseforge.appimage");
+        assert_eq!(args, vec!["--no-sandbox", "curseforge://install?addonId=1620704"]);
+    }
+
+    #[test]
+    fn rejects_prism_cfauth_and_missing_tryexec() {
+        let prism = "\
+[Desktop Entry]
+Name=Prism Launcher
+Exec=prismlauncher %U
+MimeType=x-scheme-handler/curseforge;
+StartupWMClass=PrismLauncher
+";
+        assert!(curseforge_exec_from_desktop("org.prismlauncher.PrismLauncher.desktop", prism, |_| true).is_none());
+
+        let cfauth = "\
+[Desktop Entry]
+Name=CurseForge Auth Handler
+Exec=/usr/bin/cfauth %u
+MimeType=x-scheme-handler/cfauth;
+";
+        assert!(curseforge_exec_from_desktop("cfauth-handler.desktop", cfauth, |_| true).is_none());
+
+        let missing = "\
+[Desktop Entry]
+Name=CurseForge
+TryExec=/no/such/curseforge.appimage
+Exec=/no/such/curseforge.appimage %U
+MimeType=x-scheme-handler/curseforge;
+";
+        assert!(curseforge_exec_from_desktop("curseforge.desktop", missing, |_| false).is_none());
+    }
+
+    #[test]
+    fn appends_uri_when_exec_has_no_placeholder() {
+        let tokens = parse_desktop_exec("\"/opt/CurseForge/curseforge\" --no-sandbox");
+        let (envs, prog, args) = build_curseforge_command_parts(&tokens, "curseforge://install?addonId=26886").unwrap();
+        assert!(envs.is_empty());
+        assert_eq!(prog, "/opt/CurseForge/curseforge");
+        assert_eq!(args, vec!["--no-sandbox", "curseforge://install?addonId=26886"]);
+    }
+}

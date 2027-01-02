@@ -79,8 +79,8 @@ struct Inner {
     /// Facts for the page, refreshed by the worker (the page must not touch /proc or the disk).
     running: Mutex<bool>,
     version: Mutex<Option<String>>,
-    /// Per-flavor `(display_name, has_tsm, has_apphelper)`.
-    addon_flavors: Mutex<Vec<(String, bool, bool)>>,
+    /// Per-flavor `(display_name, has_tsm)`.
+    addon_flavors: Mutex<Vec<(String, bool)>>,
     /// Someone else's TradeSkillMaster menu entry, if there is one.
     foreign_entry: Mutex<Option<PathBuf>>,
     /// The app Hearthlink started, and when.
@@ -291,7 +291,7 @@ impl Inner {
             .into_iter()
             .map(|f| {
                 let a = f.addons_dir();
-                (f.display_name(), a.join("TradeSkillMaster").is_dir(), a.join("TradeSkillMaster_AppHelper").is_dir())
+                (f.display_name(), a.join("TradeSkillMaster").is_dir())
             })
             .collect();
         *self.addon_flavors.lock().unwrap() = flavors;
@@ -732,16 +732,10 @@ impl Inner {
             let running = *self.running.lock().unwrap();
             if !c.is_busy() {
                 let addons = self.addon_flavors.lock().unwrap().clone();
-                let any_both = addons.iter().any(|(_, tsm, helper)| *tsm && *helper);
-                let any_tsm = addons.iter().any(|(_, tsm, _)| *tsm);
-                let tsm_without_helper = addons.iter().any(|(_, tsm, helper)| *tsm && !*helper);
+                let any_tsm = addons.iter().any(|(_, tsm)| *tsm);
                 let (h, t) = match installed_version() {
                     None => (Health::Attention, core::i18n::tr("Not installed yet", "Noch nicht installiert").to_string()),
-                    Some(_) if !addons.is_empty() && tsm_without_helper => (
-                        Health::Attention,
-                        core::i18n::tr("TradeSkillMaster_AppHelper addon missing", "Addon TradeSkillMaster_AppHelper fehlt").to_string(),
-                    ),
-                    Some(_) if !addons.is_empty() && !any_both && !any_tsm => (
+                    Some(_) if !addons.is_empty() && !any_tsm => (
                         Health::Attention,
                         core::i18n::tr("TSM in-game addon missing", "TSM-Addon im Spiel fehlt").to_string(),
                     ),
@@ -823,45 +817,29 @@ impl Service for Tsm {
 
         use core::i18n::{is_de, tr};
         let addons = i.addon_flavors.lock().unwrap().clone();
-        let any_both = addons.iter().any(|(_, tsm, helper)| *tsm && *helper);
-        let tsm_without_helper = addons.iter().any(|(_, tsm, helper)| *tsm && !*helper);
-        if !addons.is_empty() && (!any_both || tsm_without_helper) {
+        let any_tsm = addons.iter().any(|(_, tsm)| *tsm);
+        if !addons.is_empty() && !any_tsm {
             let badges: Vec<(&str, bool, &str)> = addons
                 .iter()
-                .map(|(name, tsm, helper)| {
-                    let ok = *tsm && *helper;
-                    let detail = match (*tsm, *helper) {
-                        (true, true) => tr("installed", "installiert"),
-                        (true, false) => tr("AppHelper missing", "AppHelper fehlt"),
-                        (false, true) => tr("TSM addon missing", "TSM-Addon fehlt"),
-                        (false, false) => tr("missing", "fehlt"),
-                    };
-                    (name.as_str(), ok, detail)
-                })
+                .map(|(name, tsm)| (name.as_str(), *tsm, if *tsm { tr("installed", "installiert") } else { tr("missing", "fehlt") }))
                 .collect();
-            let title = if tsm_without_helper {
-                tr("TradeSkillMaster_AppHelper addon missing", "Addon TradeSkillMaster_AppHelper fehlt")
-            } else {
-                tr("TradeSkillMaster in-game addon missing", "TradeSkillMaster-Addon fehlt")
-            };
+            let title = tr("TradeSkillMaster in-game addon missing", "TradeSkillMaster-Addon fehlt");
             ui.add_space(8.0);
             crate::ui::callout(
                 ui,
                 Health::Attention,
                 title,
                 tr(
-                    "The TSM desktop app needs both TradeSkillMaster and TradeSkillMaster_AppHelper installed in WoW to pass auction data into the game.",
-                    "Die TSM-Desktop-App benötigt sowohl TradeSkillMaster als auch TradeSkillMaster_AppHelper in WoW, um Auktionsdaten ins Spiel zu übertragen.",
+                    "The TSM desktop app needs the TradeSkillMaster addon installed in WoW to pass auction data into the game.",
+                    "Die TSM-Desktop-App benötigt das Addon TradeSkillMaster in WoW, um Auktionsdaten ins Spiel zu übertragen.",
                 ),
                 |ui| {
                     crate::ui::flavor_badges(ui, &badges);
-                    ui.hyperlink_to(
-                        crate::ui::ib(crate::ui::icon::EXTERNAL, "TradeSkillMaster"),
+                    crate::ui::curseforge_link(
+                        ui,
+                        "TradeSkillMaster",
+                        26886,
                         "https://www.curseforge.com/wow/addons/tradeskill-master",
-                    );
-                    ui.hyperlink_to(
-                        crate::ui::ib(crate::ui::icon::EXTERNAL, "TSM AppHelper"),
-                        "https://www.curseforge.com/wow/addons/tradeskillmaster_apphelper",
                     );
                 },
             );

@@ -983,18 +983,24 @@ impl Service for WowAudit {
                 |ui| {
                     crate::ui::flavor_badges(ui, &badges);
                     if miss_wish || miss_loot {
-                        ui.hyperlink_to(
-                            crate::ui::ib(crate::ui::icon::EXTERNAL, "RCLootCouncil - wowaudit"),
+                        crate::ui::curseforge_link(
+                            ui,
+                            "RCLootCouncil - wowaudit",
+                            1092069,
                             "https://www.curseforge.com/wow/addons/rclootcouncil-wowaudit",
                         );
-                        ui.hyperlink_to(
-                            crate::ui::ib(crate::ui::icon::EXTERNAL, "Gargul"),
+                        crate::ui::curseforge_link(
+                            ui,
+                            "Gargul",
+                            418746,
                             "https://www.curseforge.com/wow/addons/gargul",
                         );
                     }
                     if miss_comp {
-                        ui.hyperlink_to(
-                            crate::ui::ib(crate::ui::icon::EXTERNAL, "WowauditCompanion"),
+                        crate::ui::curseforge_link(
+                            ui,
+                            "WowauditCompanion",
+                            384840,
                             "https://www.curseforge.com/wow/addons/wowaudit-companion",
                         );
                     }
